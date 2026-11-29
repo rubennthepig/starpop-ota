@@ -1288,7 +1288,19 @@ diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
      for screen in NORMAL_SCREENS.into_iter().chain([
          Screen::Maintenance,
          Screen::Diagnostics,
-@@ -5342,6 +5342,52 @@
+@@ -2269,9 +2269,8 @@
+         .collect();
+     assert_eq!(labels[0], "Up Next");
+     assert!(labels.contains(&"Go to Album".to_owned()));
+-    assert!(!labels
+-        .iter()
+-        .any(|l| l.contains("info") || l.contains("Info")));
++    assert!(labels.iter().any(|l| l == "Song Info"));
++    assert_eq!(labels.iter().filter(|l| l.contains("info") || l.contains("Info")).count(), 1);
+     // In the options sheet the wheel moves the sheet, not the volume.
+     assert_eq!(
+         ui.model_action(&mut m, Action::WheelClockwise(1)),
+@@ -5342,6 +5341,52 @@
  }
  
  #[test]
@@ -1341,7 +1353,7 @@ diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
  fn add_to_playlist_from_a_song_new_playlist_and_the_favorites_heart() {
      use reborn_core::{playlist::PlaylistEdit, PlaylistRequest};
      let (mut ui, mut m) = playlists_app();
-@@ -5447,6 +5493,7 @@
+@@ -5447,6 +5492,7 @@
              "Play Next",
              "Add to Queue",
              "Sort",
@@ -1349,7 +1361,7 @@ diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
              "Duplicate",
              "Clear Playlist",
              "Move"
-@@ -6910,7 +6957,7 @@
+@@ -6910,7 +6956,7 @@
      let tracks = m.library.tracks.clone();
      let rows = ui.modal_rows_public(m, &tracks);
      ui.model_action(m, Action::Back);
@@ -1358,7 +1370,7 @@ diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
      rows.into_iter()
          .filter(|r| r.label.starts_with("Go to"))
          .map(|r| (r.label, r.key))
-@@ -7072,7 +7119,8 @@
+@@ -7072,7 +7118,8 @@
              "Add to Playlist…",
              "Go to Album",
              "Go to Artist",
@@ -1368,7 +1380,7 @@ diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
          ]
      );
      // Up Next: a song to come, then the song playing.
-@@ -7089,7 +7137,8 @@
+@@ -7089,7 +7136,8 @@
              "Add to Playlist…",
              "Go to Album",
              "Go to Artist",
@@ -1378,7 +1390,7 @@ diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
          ]
      );
      m.navigation.focus = 0;
-@@ -7101,13 +7150,14 @@
+@@ -7101,13 +7149,14 @@
              "Go to Album",
              "Go to Artist",
              "Save Up Next as Playlist…",
@@ -1395,7 +1407,7 @@ diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
      assert!(!now.iter().any(|l| l.contains("as Playlist")));
      // An album, a playlist and a playlist's song.
      let mut m = app(Screen::Albums);
-@@ -7807,6 +7857,102 @@
+@@ -7807,6 +7856,102 @@
      })
      .unwrap();
      assert_eq!(old.shuffle_mode(), ShuffleMode::Songs);
@@ -1498,3 +1510,20 @@ diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
  }
  
  #[test]
+diff --git a/crates/reborn-ui/src/skin/tests.rs b/crates/reborn-ui/src/skin/tests.rs
+--- a/crates/reborn-ui/src/skin/tests.rs
++++ b/crates/reborn-ui/src/skin/tests.rs
+@@ -793,10 +793,10 @@
+     m.screen = Screen::TrackInfo;
+     let page = crate::pages::page(&crate::Ui::default(), &m, &tracks);
+     let format = |page: &crate::pages::Page| {
+-        page.facts
++        page.rows
+             .iter()
+-            .find(|(label, _)| label == "Format")
+-            .map(|(_, value)| value.clone())
++            .find(|row| row.label == "Format")
++            .map(|row| row.secondary.clone())
+     };
+     assert_eq!(format(&page).as_deref(), Some("MP3 · 44.1 kHz · 320 kbps"));
+     // Unknown (0): no number, and nothing in the skin field.
