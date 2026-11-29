@@ -1,0 +1,42 @@
+name: Music management validation
+on:
+  push:
+    branches: [feature/music-management]
+    paths:
+      - 'patches/music-management.patch'
+      - '.github/workflows/music-management-tests.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    if: github.ref == 'refs/heads/feature/music-management'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        baseline: [baseline-283, baseline-294]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install graphics dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libdrm-dev libgbm-dev libegl1-mesa-dev libgles2-mesa-dev
+      - name: Fetch exact upstream and check patch
+        env:
+          BASELINE: ${{ matrix.baseline }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$BASELINE" https://github.com/SchulzCode/Y2Reborn.git upstream
+          git -C upstream apply --check "$GITHUB_WORKSPACE/patches/music-management.patch"
+          git -C upstream apply "$GITHUB_WORKSPACE/patches/music-management.patch"
+          git -C upstream diff --check
+      - name: Compile and test core and UI
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          cargo fmt --all
+          cargo test --locked --offline -p reborn-core -p reborn-ui
