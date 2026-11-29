@@ -1027,7 +1027,16 @@ diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
  fn add_to_playlist_from_a_song_new_playlist_and_the_favorites_heart() {
      use reborn_core::{playlist::PlaylistEdit, PlaylistRequest};
      let (mut ui, mut m) = playlists_app();
-@@ -7807,6 +7853,47 @@
+@@ -5447,7 +5493,8 @@
+             "Play Next",
+             "Add to Queue",
+             "Sort",
++            "Undo Last Edit",
+             "Duplicate",
+             "Clear Playlist",
+             "Move"
+         ]
+@@ -7807,6 +7854,47 @@
      })
      .unwrap();
      assert_eq!(old.shuffle_mode(), ShuffleMode::Songs);
