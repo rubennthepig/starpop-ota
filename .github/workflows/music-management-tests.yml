@@ -4,6 +4,7 @@ on:
     branches: [feature/music-management]
     paths:
       - 'patches/music-management.patch'
+      - 'ci/build.sh'
       - '.github/workflows/music-management-tests.yml'
   workflow_dispatch:
 permissions:
@@ -60,3 +61,32 @@ jobs:
           sudo mount -o loop,uid="$(id -u)",gid="$(id -g)" "$scratch/card.img" "$scratch/mnt"
           TMPDIR="$scratch/mnt" cargo test --locked --offline -p reborn-platform storage::trash::tests::move_preserves_inode_and_bytes_restore_never_overwrites -- --exact
           TMPDIR="$scratch/mnt" cargo test --locked --offline -p reborn-platform storage::trash::tests::purge_checks_record_and_source_and_only_unlinks_payload -- --exact
+
+  candidate:
+    needs: test
+    if: github.ref == 'refs/heads/feature/music-management' && github.event_name == 'push' && contains(github.event.head_commit.message, '[candidate]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Host build requirements
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost
+          sudo apt-get update
+          sudo apt-get install -y build-essential git bubblewrap python3 python3-pil python3-pyelftools pkg-config rsync cpio unzip bzip2 gzip tar file bc wget gawk perl patch e2fsprogs util-linux android-sdk-libsparse-utils libavformat-dev libavcodec-dev libavutil-dev libavfilter-dev libswresample-dev libswscale-dev libasound2-dev libdbus-1-dev libsqlite3-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgles2-mesa-dev libsodium-dev clang zstd libblkid-dev
+          if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi
+          bwrap --unshare-all --ro-bind / / --proc /proc --dev /dev -- /bin/true
+          df -h .
+      - name: Build unsigned combined Starpop candidate
+        env:
+          STARPOP_MUSIC_MANAGEMENT: '1'
+          REBORN_CARGO: /home/runner/.cargo/bin/cargo
+        run: bash ci/build.sh baseline-294
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-music-management-candidate
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 7
