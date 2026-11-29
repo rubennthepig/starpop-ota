@@ -269,18 +269,6 @@ diff --git a/crates/reborn-core/src/playlist.rs b/crates/reborn-core/src/playlis
 +        assert!(p.entries.iter().eq(original.iter().rev()));
 +    }
 +}
-diff --git a/crates/reborn-core/src/lib.rs b/crates/reborn-core/src/lib.rs
---- a/crates/reborn-core/src/lib.rs
-+++ b/crates/reborn-core/src/lib.rs
-@@ -755,6 +755,8 @@
-     DeletePlaylist,
-     /// Take every song out of a playlist (Y2Linux #103).
-     ClearPlaylist,
-+    RemovePlaylistSelection,
-+    RemovePlaylistDuplicates,
-     Platform(PlatformTask),
-     /// The one-time question after the update: send error reports or not.
-     ReportsQuestion,
 diff --git a/crates/reborn-platform/src/playlists.rs b/crates/reborn-platform/src/playlists.rs
 --- a/crates/reborn-platform/src/playlists.rs
 +++ b/crates/reborn-platform/src/playlists.rs
@@ -739,129 +727,6 @@ diff --git a/crates/reborn-ui/src/playlists_ui.rs b/crates/reborn-ui/src/playlis
      }
  
      /// While a song is being moved, the wheel (or Up/Down) carries it, Select
-diff --git a/crates/reborn-ui/src/lib.rs b/crates/reborn-ui/src/lib.rs
---- a/crates/reborn-ui/src/lib.rs
-+++ b/crates/reborn-ui/src/lib.rs
-@@ -491,6 +491,8 @@
-     wifi_join_seen: u64,
-     /// Playlist files as read, and what the Playlist screens are doing.
-     pub playlists: playlists_ui::PlaylistsView,
-+    /// Snapshot of matching playlist rows, built once when the listener asks.
-+    pub(crate) song_memberships: Vec<Item>,
-     /// Which library song each playlist entry names.
-     playlist_index: RefCell<playlist_index::Index>,
-     playlist_rows_cache: RefCell<Option<(playlists_ui::RowsKey, Vec<Item>)>>,
-@@ -801,6 +803,7 @@
-         ConfirmAction::ClearCache => "Clear",
-         ConfirmAction::DeletePlaylist => "Delete",
-         ConfirmAction::ClearPlaylist => "Clear",
-+        ConfirmAction::RemovePlaylistSelection | ConfirmAction::RemovePlaylistDuplicates => "Remove",
-         ConfirmAction::PowerOff => "Power Off",
-         ConfirmAction::Reboot => "Restart",
-         ConfirmAction::Platform(PlatformTask::UpdateApply) => "Restart and Install",
-@@ -825,6 +828,14 @@
-         ConfirmAction::ClearPlaylist => (
-             "Clear This Playlist?",
-             "Every song is taken out of it. The playlist stays, and so do your songs.",
-+        ),
-+        ConfirmAction::RemovePlaylistDuplicates => (
-+            "Remove Exact Duplicates?",
-+            "Keep the first entry for each identical file path. Music files stay.",
-+        ),
-+        ConfirmAction::RemovePlaylistSelection => (
-+            "Remove Selected Songs?",
-+            "Only the selected playlist entries are removed. Your music files stay.",
-         ),
-         ConfirmAction::ClearQueue => (
-             "Clear Upcoming Songs?",
-diff --git a/crates/reborn-ui/src/context_menus.rs b/crates/reborn-ui/src/context_menus.rs
---- a/crates/reborn-ui/src/context_menus.rs
-+++ b/crates/reborn-ui/src/context_menus.rs
-@@ -2,12 +2,38 @@
- use crate::*;
- 
- impl Ui {
-+    pub(crate) fn open_track_info(&mut self, m: &mut AppModel, track: &Track) {
-+        // A library index is unstable after a scan; retain source and path.
-+        if let Ok(identity) = serde_json::to_string(&(&track.source_id, &track.path)) {
-+            Self::go(m, Screen::TrackInfo, format!("song:{identity}"));
-+        } else {
-+            self.flash("Couldn't read this file's path");
-+        }
-+    }
-+
-     pub(crate) fn modal_action(&mut self, m: &mut AppModel, tracks: &[Track]) -> Effect {
-         let rows = self.modal_rows(m, tracks);
-         let Some(row) = rows.get(m.navigation.modal_focus).filter(|r| r.enabled) else {
-             return Effect::None;
-         };
-         let key = row.key.clone();
-+        if m.screen == Screen::TrackInfo
-+            && m.navigation.modal == Some(Modal::ContextMenu)
-+            && m.navigation.context_key.as_deref() == Some("starpop_memberships")
-+        {
-+            Self::close_modal(m);
-+            if let Some(path) = key.strip_prefix("starpop_member:") {
-+                let path = std::path::Path::new(path);
-+                // The playlist might have been removed during the open sheet.
-+                if self.playlists.get(path).is_some() {
-+                    Self::go(m, Screen::Playlist, path.to_string_lossy());
-+                } else {
-+                    self.flash("This playlist is no longer available");
-+                }
-+            }
-+            self.song_memberships.clear();
-+            return Effect::None;
-+        }
-         match m.navigation.modal.clone() {
-             Some(Modal::OutputPicker) => {
-                 Self::close_modal(m);
-@@ -71,6 +97,9 @@
-             }
-             Some(Modal::Confirm(confirm)) => {
-                 if key == "cancel" {
-+                    if confirm == ConfirmAction::RemovePlaylistDuplicates {
-+                        self.playlists.duplicate_edit = None;
-+                    }
-                     Self::close_modal(m);
-                     return Effect::None;
-                 }
-@@ -114,6 +143,13 @@
-                         }
-                         None => Effect::None,
-                     },
-+                    ConfirmAction::RemovePlaylistSelection => self.confirm_playlist_removal(m),
-+                    ConfirmAction::RemovePlaylistDuplicates => match self.playlists.duplicate_edit.take() {
-+                        Some((path, edit)) => Effect::Playlist(Box::new(reborn_core::PlaylistRequest::Edit {
-+                            path, edit, create: false,
-+                        })),
-+                        None => Effect::None,
-+                    },
-                     ConfirmAction::PowerOff => Effect::PowerOff,
-                     ConfirmAction::Reboot => Effect::Reboot,
-                     ConfirmAction::Platform(task) => Effect::Platform(task),
-@@ -442,11 +478,16 @@
-             }
-             "go_source" => self.go_to_origin(m, tracks),
-             "track_info" => {
--                Self::go(
--                    m,
--                    Screen::TrackInfo,
--                    track_index.map(|i| i.to_string()).unwrap_or_default(),
--                );
-+                let track = if m.screen == Screen::NowPlaying {
-+                    m.current().cloned()
-+                } else {
-+                    track_index.and_then(|i| tracks.get(i)).cloned()
-+                };
-+                if let Some(track) = track {
-+                    self.open_track_info(m, &track);
-+                } else {
-+                    self.flash("This song isn't on the player");
-+                }
-                 Effect::None
-             }
-             "queue_play" => queue_target.map(Effect::PlayQueue).unwrap_or(Effect::None),
 diff --git a/crates/reborn-ui/src/rows.rs b/crates/reborn-ui/src/rows.rs
 --- a/crates/reborn-ui/src/rows.rs
 +++ b/crates/reborn-ui/src/rows.rs
@@ -902,104 +767,417 @@ diff --git a/crates/reborn-ui/src/rows.rs b/crates/reborn-ui/src/rows.rs
                      Screen::Bluetooth => self.device(key).map(|d| d.name.clone()),
                      Screen::Wifi => key.and_then(|k| k.strip_prefix("saved:")).and_then(|id| {
                          self.wifi
-diff --git a/crates/reborn-ui/src/pages.rs b/crates/reborn-ui/src/pages.rs
---- a/crates/reborn-ui/src/pages.rs
-+++ b/crates/reborn-ui/src/pages.rs
-@@ -1737,14 +1737,20 @@
+diff --git a/crates/reborn-ui/src/skin/tests.rs b/crates/reborn-ui/src/skin/tests.rs
+--- a/crates/reborn-ui/src/skin/tests.rs
++++ b/crates/reborn-ui/src/skin/tests.rs
+@@ -793,10 +793,10 @@
+     m.screen = Screen::TrackInfo;
+     let page = crate::pages::page(&crate::Ui::default(), &m, &tracks);
+     let format = |page: &crate::pages::Page| {
+-        page.facts
++        page.rows
+             .iter()
+-            .find(|(label, _)| label == "Format")
+-            .map(|(_, value)| value.clone())
++            .find(|row| row.label == "Format")
++            .map(|row| row.secondary.clone())
+     };
+     assert_eq!(format(&page).as_deref(), Some("MP3 · 44.1 kHz · 320 kbps"));
+     // Unknown (0): no number, and nothing in the skin field.
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -310,6 +310,7 @@
+  "libc",
+  "reborn-core",
+  "reborn-observability",
++ "rustix",
+  "serde",
+  "serde_json",
+  "y2p-contract",
+diff --git a/crates/reborn-platform/Cargo.toml b/crates/reborn-platform/Cargo.toml
+--- a/crates/reborn-platform/Cargo.toml
++++ b/crates/reborn-platform/Cargo.toml
+@@ -9,6 +9,7 @@
+ serde_json.workspace = true
+ libc.workspace = true
+ dbus.workspace = true
++rustix = { version = "=1.1.3", features = ["fs"] }
+ reborn-core = { path = "../reborn-core" }
+ y2p-contract = { path = "../y2p-contract" }
+ reborn-observability = { path = "../reborn-observability" }
+diff --git a/crates/reborn-platform/src/storage.rs b/crates/reborn-platform/src/storage.rs
+--- a/crates/reborn-platform/src/storage.rs
++++ b/crates/reborn-platform/src/storage.rs
+@@ -1,5 +1,7 @@
+ #![forbid(unsafe_code)]
+ use reborn_core::{MediaSource, Source, Track};
++mod trash;
++pub use trash::{list_trash, move_to_trash, purge_trash_entry, restore_trash_entry, TrashEntry, TrashListing};
+ use std::{
+     fs,
+     os::fd::AsRawFd,
+@@ -228,31 +230,31 @@
+ /// Validate the live card claim and pin a regular file before decoder admission.
+ /// Keep this value alive for the decoder's lifetime, including queued tracks.
+ pub fn pin_track(track: &Track, music: &Path) -> Result<PinnedTrack, String> {
+-    let current_sources = || {
+-        let mut current = sources(music);
+-        // Desktop/headless fixtures use an explicit directory without Y2DATA.
+-        // Managed Y2 media always requires its real platform mount/claim.
+-        if !platform_manages_media() && !current.iter().any(|s| s.id == "internal") {
+-            current.push(Source {
+-                id: "internal".into(),
+-                kind: MediaSource::Internal,
+-                root: music.into(),
+-                mount: "configured directory".into(),
+-                mount_id: None,
+-                online: music.is_dir(),
+-            });
+-        }
+-        current
+-    };
+-    let source = current_sources()
++    let source = available_sources(music)
+         .into_iter()
+         .find(|s| s.online && s.id == track.source_id)
+         .ok_or("track source unavailable")?;
+     let pinned = pin_source_path(track, &source)?;
+-    if !current_sources().contains(&source) {
++    if !available_sources(music).contains(&source) {
+         return Err("track source changed during open".into());
      }
+     Ok(pinned)
++}
++fn available_sources(music: &Path) -> Vec<Source> {
++    let mut current = sources(music);
++    // Desktop/headless fixtures use an explicit directory without Y2DATA.
++    // Managed Y2 media always requires its real platform mount/claim.
++    if !platform_manages_media() && !current.iter().any(|s| s.id == "internal") {
++        current.push(Source {
++            id: "internal".into(),
++            kind: MediaSource::Internal,
++            root: music.into(),
++            mount: "configured directory".into(),
++            mount_id: None,
++            online: music.is_dir(),
++        });
++    }
++    current
+ }
+ #[derive(Clone, Debug)]
+ pub struct Mount {
+diff --git a/crates/reborn-library/src/lib.rs b/crates/reborn-library/src/lib.rs
+--- a/crates/reborn-library/src/lib.rs
++++ b/crates/reborn-library/src/lib.rs
+@@ -1253,7 +1253,7 @@
+ /// Folders macOS keeps on removable media (search index, change log, bin).
+ /// They never hold the owner's music and are often unreadable.
+ pub fn system_folder(name: &std::ffi::OsStr) -> bool {
+-    matches!(
++    name.as_encoded_bytes().eq_ignore_ascii_case(b".starpop-trash") || matches!(
+         name.as_encoded_bytes(),
+         b".Spotlight-V100" | b".fseventsd" | b".Trashes" | b".TemporaryItems"
+     )
+diff --git a/crates/reborn-core/src/lib.rs b/crates/reborn-core/src/lib.rs
+--- a/crates/reborn-core/src/lib.rs
++++ b/crates/reborn-core/src/lib.rs
+@@ -596,6 +596,47 @@
+     Delete(std::path::PathBuf),
  }
  
-+pub(crate) fn track_info_track<'a>(m: &'a AppModel, tracks: &'a [Track]) -> Option<&'a Track> {
-+    if let Some(identity) = m.navigation.filter.strip_prefix("song:") {
-+        let (source, path): (String, std::path::PathBuf) = serde_json::from_str(identity).ok()?;
-+        let matches = |t: &&Track| t.source_id == source && t.path == path;
-+        return tracks.iter().find(matches).or_else(|| m.current().filter(matches));
++/// A song's identity and revision as shown to the listener.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct TrashTrack {
++    pub source_id: String,
++    pub path: PathBuf,
++    pub size: u64,
++    pub mtime: i64,
++}
++impl From<&Track> for TrashTrack {
++    fn from(t: &Track) -> Self {
++        Self { source_id: t.source_id.clone(), path: t.path.clone(), size: t.size, mtime: t.mtime }
 +    }
-+    if m.navigation.filter.is_empty() {
-+        return m.current();
++}
++impl TrashTrack {
++    pub fn matches(&self, t: &Track) -> bool {
++        self.source_id == t.source_id && self.path == t.path && self.size == t.size && self.mtime == t.mtime
 +    }
-+    m.navigation.filter.parse::<usize>().ok().and_then(|i| tracks.get(i))
 +}
 +
- fn track_info(m: &AppModel, tracks: &[Track]) -> Page {
--    let track = m
--        .navigation
--        .filter
--        .parse::<usize>()
--        .ok()
--        .and_then(|i| tracks.get(i))
--        .or_else(|| m.current());
-+    let track = track_info_track(m, tracks);
-     let Some(t) = track else {
-         return Page::hero(
-             "Song Not Found",
-@@ -1770,19 +1776,36 @@
-             MediaSource::SdCard(_) => "SD Card",
-         })
-         .unwrap_or("");
--    let mut page = Page::default()
--        .fact("Title", crate::track_title(t))
--        .fact("Artist", crate::names_or_unknown(&t.artist))
--        .fact("Album", crate::display_or_unknown(&t.album))
--        .fact("Length", crate::components::time(t.duration_ms));
--    if !format.is_empty() {
--        page = page.fact("Format", format);
-+    let mut fields = vec![
-+        ("Title", crate::track_title(t).to_owned()),
-+        ("Artist", crate::names_or_unknown(&t.artist).into_owned()),
-+        ("Album", crate::display_or_unknown(&t.album).to_owned()),
-+        ("Album Artist", crate::display_or_unknown(t.tagged_album_artist()).to_owned()),
-+        ("Length", crate::components::time(t.duration_ms)),
-+        ("Format", if format.is_empty() { "Unknown".into() } else { format }),
-+        ("Channels", if t.channels == 0 { "Unknown".into() } else { t.channels.to_string() }),
-+        ("File Size", human_bytes(t.size)),
-+        ("Disc / Track", format!("{} / {}", t.disc, t.track)),
-+        ("File", t.filename.clone()),
-+        ("Path", t.path.to_string_lossy().into_owned()),
-+        ("Location", if location.is_empty() { "Unknown".into() } else { location.into() }),
-+    ];
-+    if !t.genre.is_empty() {
-+        fields.push(("Genre", t.genre.clone()));
-     }
--    page = page.fact("File", t.filename.clone());
--    if !location.is_empty() {
--        page = page.fact("Location", location);
-+    if t.year != 0 {
-+        fields.push(("Year", t.year.to_string()));
-     }
--    page
-+    let mut rows: Vec<Item> = fields.into_iter()
-+        .map(|(label, value)| Item::new(label, format!("value:{label}\u{1f}{value}"))
-+            .with_secondary(value).with_kind(RowKind::Chevron))
-+        .collect();
-+    if !t.is_radio() {
-+        rows.insert(0, Item::new("In Playlists", "starpop_membership")
-+            .with_secondary("View playlists containing this song")
-+            .with_kind(RowKind::Chevron));
-+    }
-+    Page::rows(rows)
- }
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
++pub struct TrashEntry {
++    pub id: String,
++    pub source_id: String,
++    pub relative: PathBuf,
++    pub title: String,
++    pub artist: String,
++    pub size: u64,
++    pub mtime: i64,
++    pub deleted_at: u64,
++}
++
++pub const MAX_TRASH_BATCH: usize = 20;
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum TrashRequest {
++    Refresh,
++    Move(Vec<TrashTrack>),
++    Restore(TrashEntry),
++    Purge(Vec<TrashEntry>),
++}
++
+ /// Settings > Last.fm requests. A password lives only in `Login` on its way
+ /// to the one sign-in request and is never printed.
+ #[derive(Clone, PartialEq, Eq)]
+@@ -755,6 +796,12 @@
+     DeletePlaylist,
+     /// Take every song out of a playlist (Y2Linux #103).
+     ClearPlaylist,
++    RemovePlaylistSelection,
++    RemovePlaylistDuplicates,
++    TrashMove,
++    TrashRestore,
++    TrashPurge,
++    TrashEmpty,
+     Platform(PlatformTask),
+     /// The one-time question after the update: send error reports or not.
+     ReportsQuestion,
+@@ -1572,6 +1619,7 @@
+     StopPlayback,
+     Radio(RadioRequest),
+     Playlist(Box<PlaylistRequest>),
++    Trash(Box<TrashRequest>),
+     LastFm(LastFmRequest),
+     SetScrobbleLog(bool),
+     /// Settings → System → Software Update → Update Notifications (Y2Reborn #97).
+diff --git a/crates/reborn-ui/src/lib.rs b/crates/reborn-ui/src/lib.rs
+--- a/crates/reborn-ui/src/lib.rs
++++ b/crates/reborn-ui/src/lib.rs
+@@ -491,6 +491,12 @@
+     wifi_join_seen: u64,
+     /// Playlist files as read, and what the Playlist screens are doing.
+     pub playlists: playlists_ui::PlaylistsView,
++    /// Snapshot of matching playlist rows, built once when the listener asks.
++    pub(crate) song_memberships: Vec<Item>,
++    pub trash_entries: Vec<reborn_core::TrashEntry>,
++    pub trash_warnings: Vec<String>,
++    pub(crate) trash_pending: Option<reborn_core::TrashRequest>,
++    pub(crate) selection_library_stamp: Option<(usize, usize)>,
+     /// Which library song each playlist entry names.
+     playlist_index: RefCell<playlist_index::Index>,
+     playlist_rows_cache: RefCell<Option<(playlists_ui::RowsKey, Vec<Item>)>>,
+@@ -801,6 +807,10 @@
+         ConfirmAction::ClearCache => "Clear",
+         ConfirmAction::DeletePlaylist => "Delete",
+         ConfirmAction::ClearPlaylist => "Clear",
++        ConfirmAction::TrashMove => "Move to Trash",
++        ConfirmAction::TrashRestore => "Restore",
++        ConfirmAction::TrashPurge | ConfirmAction::TrashEmpty => "Delete Permanently",
++        ConfirmAction::RemovePlaylistSelection | ConfirmAction::RemovePlaylistDuplicates => "Remove",
+         ConfirmAction::PowerOff => "Power Off",
+         ConfirmAction::Reboot => "Restart",
+         ConfirmAction::Platform(PlatformTask::UpdateApply) => "Restart and Install",
+@@ -818,6 +828,22 @@
  
- pub fn khz(rate: u32) -> String {
-diff --git a/crates/reborn-ui/src/screens.rs b/crates/reborn-ui/src/screens.rs
---- a/crates/reborn-ui/src/screens.rs
-+++ b/crates/reborn-ui/src/screens.rs
-@@ -259,6 +259,8 @@
-     // So is Wi-Fi Share's address with its code, and the drawing of the player's buttons.
-     if (m.screen == Screen::SettingsLibrary && !ui.share.address.is_empty())
-         || crate::buttons_page::face(m).is_some()
-+        // Older skins draw Song Info's static facts, not its expanded list.
-+        || m.screen == Screen::TrackInfo
-         || film_playing(m)
-     {
-         return None;
+ fn confirm_copy(action: ConfirmAction) -> (&'static str, &'static str) {
+     match action {
++        ConfirmAction::TrashMove => (
++            "Move Selected Music to Trash?",
++            "Files stay on their storage and can be restored. Playlist entries stay. Playback must be paused.",
++        ),
++        ConfirmAction::TrashRestore => (
++            "Restore This Song?",
++            "Return the file to its original folder, without replacing any file there.",
++        ),
++        ConfirmAction::TrashPurge => (
++            "Permanently Delete This Song?",
++            "The audio file will be removed from storage. This cannot be undone.",
++        ),
++        ConfirmAction::TrashEmpty => (
++            "Permanently Empty Listed Trash?",
++            "Deletes the listed files on connected storages. This cannot be undone.",
++        ),
+         ConfirmAction::DeletePlaylist => (
+             "Delete This Playlist?",
+             "The playlist file is deleted from the player. Your songs stay.",
+@@ -825,6 +851,14 @@
+         ConfirmAction::ClearPlaylist => (
+             "Clear This Playlist?",
+             "Every song is taken out of it. The playlist stays, and so do your songs.",
++        ),
++        ConfirmAction::RemovePlaylistDuplicates => (
++            "Remove Exact Duplicates?",
++            "Keep the first entry for each identical file path. Music files stay.",
++        ),
++        ConfirmAction::RemovePlaylistSelection => (
++            "Remove Selected Songs?",
++            "Only the selected playlist entries are removed. Your music files stay.",
+         ),
+         ConfirmAction::ClearQueue => (
+             "Clear Upcoming Songs?",
+diff --git a/crates/reborn-ui/src/context_menus.rs b/crates/reborn-ui/src/context_menus.rs
+--- a/crates/reborn-ui/src/context_menus.rs
++++ b/crates/reborn-ui/src/context_menus.rs
+@@ -2,12 +2,59 @@
+ use crate::*;
+ 
+ impl Ui {
++    pub(crate) fn ask_trash_move(&mut self, m: &mut AppModel, tracks: Vec<reborn_core::TrashTrack>) -> Effect {
++        if tracks.is_empty() { self.flash("No available songs selected"); return Effect::None; }
++        let mut seen = std::collections::HashSet::new();
++        let tracks: Vec<_> = tracks.into_iter().filter(|t| seen.insert((t.source_id.clone(), t.path.clone()))).collect();
++        if tracks.len() > reborn_core::MAX_TRASH_BATCH {
++            self.flash(format!("Select up to {} songs at a time", reborn_core::MAX_TRASH_BATCH));
++            return Effect::None;
++        }
++        if matches!(m.playback, PlaybackState::Playing | PlaybackState::Buffering) {
++            self.flash("Pause playback before moving songs to Trash");
++            return Effect::None;
++        }
++        if tracks.iter().any(|t| m.current().is_some_and(|c| c.source_id == t.source_id && c.path == t.path)) {
++            self.flash("Choose a different current song before trashing this one");
++            return Effect::None;
++        }
++        self.trash_pending = Some(reborn_core::TrashRequest::Move(tracks));
++        Self::open_modal(m, Modal::Confirm(ConfirmAction::TrashMove));
++        Effect::None
++    }
++
++    pub(crate) fn open_track_info(&mut self, m: &mut AppModel, track: &Track) {
++        // A library index is unstable after a scan; retain source and path.
++        if let Ok(identity) = serde_json::to_string(&(&track.source_id, &track.path)) {
++            Self::go(m, Screen::TrackInfo, format!("song:{identity}"));
++        } else {
++            self.flash("Couldn't read this file's path");
++        }
++    }
++
+     pub(crate) fn modal_action(&mut self, m: &mut AppModel, tracks: &[Track]) -> Effect {
+         let rows = self.modal_rows(m, tracks);
+         let Some(row) = rows.get(m.navigation.modal_focus).filter(|r| r.enabled) else {
+             return Effect::None;
+         };
+         let key = row.key.clone();
++        if m.screen == Screen::TrackInfo
++            && m.navigation.modal == Some(Modal::ContextMenu)
++            && m.navigation.context_key.as_deref() == Some("starpop_memberships")
++        {
++            Self::close_modal(m);
++            if let Some(path) = key.strip_prefix("starpop_member:") {
++                let path = std::path::Path::new(path);
++                // The playlist might have been removed during the open sheet.
++                if self.playlists.get(path).is_some() {
++                    Self::go(m, Screen::Playlist, path.to_string_lossy());
++                } else {
++                    self.flash("This playlist is no longer available");
++                }
++            }
++            self.song_memberships.clear();
++            return Effect::None;
++        }
+         match m.navigation.modal.clone() {
+             Some(Modal::OutputPicker) => {
+                 Self::close_modal(m);
+@@ -71,6 +118,13 @@
+             }
+             Some(Modal::Confirm(confirm)) => {
+                 if key == "cancel" {
++                    if matches!(confirm, ConfirmAction::TrashMove | ConfirmAction::TrashRestore |
++                        ConfirmAction::TrashPurge | ConfirmAction::TrashEmpty) {
++                        self.trash_pending = None;
++                    }
++                    if confirm == ConfirmAction::RemovePlaylistDuplicates {
++                        self.playlists.duplicate_edit = None;
++                    }
+                     Self::close_modal(m);
+                     return Effect::None;
+                 }
+@@ -114,6 +168,17 @@
+                         }
+                         None => Effect::None,
+                     },
++                    ConfirmAction::RemovePlaylistSelection => self.confirm_playlist_removal(m),
++                    ConfirmAction::RemovePlaylistDuplicates => match self.playlists.duplicate_edit.take() {
++                        Some((path, edit)) => Effect::Playlist(Box::new(reborn_core::PlaylistRequest::Edit {
++                            path, edit, create: false,
++                        })),
++                        None => Effect::None,
++                    },
++                    ConfirmAction::TrashMove | ConfirmAction::TrashRestore |
++                    ConfirmAction::TrashPurge | ConfirmAction::TrashEmpty => {
++                        self.trash_pending.take().map(|r| Effect::Trash(Box::new(r))).unwrap_or(Effect::None)
++                    }
+                     ConfirmAction::PowerOff => Effect::PowerOff,
+                     ConfirmAction::Reboot => Effect::Reboot,
+                     ConfirmAction::Platform(task) => Effect::Platform(task),
+@@ -442,11 +507,16 @@
+             }
+             "go_source" => self.go_to_origin(m, tracks),
+             "track_info" => {
+-                Self::go(
+-                    m,
+-                    Screen::TrackInfo,
+-                    track_index.map(|i| i.to_string()).unwrap_or_default(),
+-                );
++                let track = if m.screen == Screen::NowPlaying {
++                    m.current().cloned()
++                } else {
++                    track_index.and_then(|i| tracks.get(i)).cloned()
++                };
++                if let Some(track) = track {
++                    self.open_track_info(m, &track);
++                } else {
++                    self.flash("This song isn't on the player");
++                }
+                 Effect::None
+             }
+             "queue_play" => queue_target.map(Effect::PlayQueue).unwrap_or(Effect::None),
 diff --git a/crates/reborn-ui/src/actions.rs b/crates/reborn-ui/src/actions.rs
 --- a/crates/reborn-ui/src/actions.rs
 +++ b/crates/reborn-ui/src/actions.rs
-@@ -515,6 +515,43 @@
+@@ -515,6 +515,81 @@
              Self::home(m);
              return Effect::None;
          }
++        if key == "starpop_trash_open" && m.screen == Screen::SettingsLibrary {
++            Self::go(m, Screen::SettingsLibrary, "starpop_trash");
++            return Effect::Trash(Box::new(reborn_core::TrashRequest::Refresh));
++        }
++        if m.screen == Screen::SettingsLibrary && m.navigation.filter.starts_with("starpop_trash") {
++            use reborn_core::TrashRequest as R;
++            if key == "starpop_trash_refresh" {
++                return Effect::Trash(Box::new(R::Refresh));
++            }
++            if let Some(id) = key.strip_prefix("starpop_trash_entry:") {
++                if self.trash_entries.iter().any(|e| format!("{}:{}", e.source_id, e.id) == id) {
++                    Self::go(m, Screen::SettingsLibrary, format!("starpop_trash_item:{id}"));
++                }
++                return Effect::None;
++            }
++            if key == "starpop_trash_empty" && m.navigation.filter == "starpop_trash" {
++                if !self.trash_entries.is_empty() {
++                    self.trash_pending = Some(R::Purge(self.trash_entries.clone()));
++                    Self::open_modal(m, Modal::Confirm(ConfirmAction::TrashEmpty));
++                }
++                return Effect::None;
++            }
++            if matches!(key, "starpop_trash_restore" | "starpop_trash_purge") {
++                if let Some(id) = m.navigation.filter.strip_prefix("starpop_trash_item:") {
++                    if let Some(entry) = self.trash_entries.iter().find(|e| format!("{}:{}", e.source_id, e.id) == id).cloned() {
++                        let restore = key == "starpop_trash_restore";
++                        self.trash_pending = Some(if restore { R::Restore(entry) } else { R::Purge(vec![entry]) });
++                        Self::open_modal(m, Modal::Confirm(if restore { ConfirmAction::TrashRestore } else { ConfirmAction::TrashPurge }));
++                    }
++                }
++                return Effect::None;
++            }
++        }
++        if m.screen == Screen::TrackInfo && key == "starpop_trash_song" {
++            let songs = pages::track_info_track(m, tracks).filter(|t| t.is_music() && !t.is_radio())
++                .map(|t| vec![reborn_core::TrashTrack::from(t)]).unwrap_or_default();
++            return self.ask_trash_move(m, songs);
++        }
 +        if m.screen == Screen::TrackInfo && key == "starpop_membership" {
 +            if !self.playlists.loaded {
 +                self.flash("Loading playlists; select In Playlists again");
@@ -1040,6 +1218,159 @@ diff --git a/crates/reborn-ui/src/actions.rs b/crates/reborn-ui/src/actions.rs
          if key.starts_with("value:") {
              Self::go(m, Screen::ValueDetail, key.trim_start_matches("value:"));
              return Effect::None;
+diff --git a/crates/reborn-ui/src/pages.rs b/crates/reborn-ui/src/pages.rs
+--- a/crates/reborn-ui/src/pages.rs
++++ b/crates/reborn-ui/src/pages.rs
+@@ -1737,14 +1737,20 @@
+     }
+ }
+ 
++pub(crate) fn track_info_track<'a>(m: &'a AppModel, tracks: &'a [Track]) -> Option<&'a Track> {
++    if let Some(identity) = m.navigation.filter.strip_prefix("song:") {
++        let (source, path): (String, std::path::PathBuf) = serde_json::from_str(identity).ok()?;
++        let matches = |t: &&Track| t.source_id == source && t.path == path;
++        return tracks.iter().find(matches).or_else(|| m.current().filter(matches));
++    }
++    if m.navigation.filter.is_empty() {
++        return m.current();
++    }
++    m.navigation.filter.parse::<usize>().ok().and_then(|i| tracks.get(i))
++}
++
+ fn track_info(m: &AppModel, tracks: &[Track]) -> Page {
+-    let track = m
+-        .navigation
+-        .filter
+-        .parse::<usize>()
+-        .ok()
+-        .and_then(|i| tracks.get(i))
+-        .or_else(|| m.current());
++    let track = track_info_track(m, tracks);
+     let Some(t) = track else {
+         return Page::hero(
+             "Song Not Found",
+@@ -1770,19 +1776,39 @@
+             MediaSource::SdCard(_) => "SD Card",
+         })
+         .unwrap_or("");
+-    let mut page = Page::default()
+-        .fact("Title", crate::track_title(t))
+-        .fact("Artist", crate::names_or_unknown(&t.artist))
+-        .fact("Album", crate::display_or_unknown(&t.album))
+-        .fact("Length", crate::components::time(t.duration_ms));
+-    if !format.is_empty() {
+-        page = page.fact("Format", format);
++    let mut fields = vec![
++        ("Title", crate::track_title(t).to_owned()),
++        ("Artist", crate::names_or_unknown(&t.artist).into_owned()),
++        ("Album", crate::display_or_unknown(&t.album).to_owned()),
++        ("Album Artist", crate::display_or_unknown(t.tagged_album_artist()).to_owned()),
++        ("Length", crate::components::time(t.duration_ms)),
++        ("Format", if format.is_empty() { "Unknown".into() } else { format }),
++        ("Channels", if t.channels == 0 { "Unknown".into() } else { t.channels.to_string() }),
++        ("File Size", human_bytes(t.size)),
++        ("Disc / Track", format!("{} / {}", t.disc, t.track)),
++        ("File", t.filename.clone()),
++        ("Path", t.path.to_string_lossy().into_owned()),
++        ("Location", if location.is_empty() { "Unknown".into() } else { location.into() }),
++    ];
++    if !t.genre.is_empty() {
++        fields.push(("Genre", t.genre.clone()));
+     }
+-    page = page.fact("File", t.filename.clone());
+-    if !location.is_empty() {
+-        page = page.fact("Location", location);
++    if t.year != 0 {
++        fields.push(("Year", t.year.to_string()));
+     }
+-    page
++    let mut rows: Vec<Item> = fields.into_iter()
++        .map(|(label, value)| Item::new(label, format!("value:{label}\u{1f}{value}"))
++            .with_secondary(value).with_kind(RowKind::Chevron))
++        .collect();
++    if t.is_music() && !t.is_radio() {
++        rows.push(Item::new("Move to Trash", "starpop_trash_song"));
++    }
++    if !t.is_radio() {
++        rows.insert(0, Item::new("In Playlists", "starpop_membership")
++            .with_secondary("View playlists containing this song")
++            .with_kind(RowKind::Chevron));
++    }
++    Page::rows(rows)
+ }
+ 
+ pub fn khz(rate: u32) -> String {
+diff --git a/crates/reborn-ui/src/pages/library.rs b/crates/reborn-ui/src/pages/library.rs
+--- a/crates/reborn-ui/src/pages/library.rs
++++ b/crates/reborn-ui/src/pages/library.rs
+@@ -7,6 +7,39 @@
+     if m.navigation.filter == crate::SHARE {
+         return share(ui);
+     }
++    if m.navigation.filter == "starpop_trash" {
++        let mut rows = vec![row("Refresh", "starpop_trash_refresh", "")];
++        if !ui.trash_entries.is_empty() {
++            rows.push(row("Empty Listed Trash", "starpop_trash_empty",
++                crate::components::count(ui.trash_entries.len(), "song", "songs")));
++        }
++        for entry in &ui.trash_entries {
++            let title = if entry.title.is_empty() {
++                entry.relative.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("Song".into())
++            } else { entry.title.clone() };
++            rows.push(row(&title, &format!("starpop_trash_entry:{}:{}", entry.source_id, entry.id),
++                format!("{} · {}", entry.artist, human_bytes(entry.size))).with_kind(RowKind::Chevron));
++        }
++        let mut page = Page::rows(rows);
++        if !ui.trash_warnings.is_empty() {
++            page.status = Some("Some trash records could not be read; their files stay.".into());
++        } else if ui.trash_entries.is_empty() {
++            page.status = Some("No deleted songs on connected storages.".into());
++        }
++        return page;
++    }
++    if m.navigation.filter.starts_with("starpop_trash_item:") {
++        let key = m.navigation.filter.trim_start_matches("starpop_trash_item:");
++        let Some(entry) = ui.trash_entries.iter().find(|entry| format!("{}:{}", entry.source_id, entry.id) == key) else {
++            return Page::rows(vec![row("Back", "back", "")]);
++        };
++        return Page::rows(vec![
++            row("Restore Song", "starpop_trash_restore", &entry.title),
++            row("Delete Permanently", "starpop_trash_purge", human_bytes(entry.size)),
++            row("Original Path", &format!("value:Original Path\u{1f}{}", entry.relative.display()), entry.relative.to_string_lossy()),
++            row("Back", "back", ""),
++        ]);
++    }
+     // Short enough for the value column; the root row counts the songs too.
+     let scan = if m.library.scanning {
+         "Scanning…".to_owned()
+@@ -29,6 +62,7 @@
+             row("Storage", "storage", storage).with_kind(RowKind::Chevron),
+             row("Wi-Fi Share", "wifi_share", "Copy music from a phone").with_kind(RowKind::Chevron),
+             row("Last.fm", "lastfm", lastfm_summary(ui, m)).with_kind(RowKind::Chevron),
++            row("Trash", "starpop_trash_open", "Restore or delete songs").with_kind(RowKind::Chevron),
+         ])
+     }
+ }
+diff --git a/crates/reborn-ui/src/screens.rs b/crates/reborn-ui/src/screens.rs
+--- a/crates/reborn-ui/src/screens.rs
++++ b/crates/reborn-ui/src/screens.rs
+@@ -259,6 +259,8 @@
+     // So is Wi-Fi Share's address with its code, and the drawing of the player's buttons.
+     if (m.screen == Screen::SettingsLibrary && !ui.share.address.is_empty())
+         || crate::buttons_page::face(m).is_some()
++        // Older skins draw Song Info's static facts, not its expanded list.
++        || m.screen == Screen::TrackInfo
+         || film_playing(m)
+     {
+         return None;
+@@ -757,6 +759,7 @@
+         Screen::DateTime => "Date & Time".into(),
+         Screen::HomeMenu => "Home Menu".into(),
+         Screen::SettingsLibrary if m.navigation.filter == crate::SHARE => "Wi-Fi Share".into(),
++        Screen::SettingsLibrary if m.navigation.filter.starts_with("starpop_trash") => "Trash".into(),
+         Screen::SettingsLibrary => "Library".into(),
+         Screen::SettingsDisplay if m.navigation.filter == crate::BATTERY_SAVER => {
+             "Battery Saver".into()
 diff --git a/crates/reborn-ui/src/up_next.rs b/crates/reborn-ui/src/up_next.rs
 --- a/crates/reborn-ui/src/up_next.rs
 +++ b/crates/reborn-ui/src/up_next.rs
@@ -1096,15 +1427,16 @@ diff --git a/crates/reborn-ui/src/up_next.rs b/crates/reborn-ui/src/up_next.rs
              || Self::entry_of(m, key).is_some_and(|id| Some(id) != m.current_entry_id())
      }
  
-@@ -384,6 +393,7 @@
+@@ -384,6 +393,8 @@
      }
  
      pub(crate) fn start_selection(&mut self, m: &AppModel, key: &str) {
 +        self.playlists.selection_generation = self.playlists.generation();
++        self.selection_library_stamp = Some(crate::library_stamp(&m.library.tracks));
          self.selection = Some(Selection {
              screen: m.screen,
              filter: m.navigation.filter.clone(),
-@@ -412,13 +422,70 @@
+@@ -412,13 +423,71 @@
                  Item::new("Add to Playlist…", "sel_playlist"),
              ]
          };
@@ -1119,6 +1451,7 @@ diff --git a/crates/reborn-ui/src/up_next.rs b/crates/reborn-ui/src/up_next.rs
 +                }
 +            }
 +        }
++        rows.push(Item::new("Move to Trash", "sel_trash"));
          for row in &mut rows {
              row.enabled = chosen > 0;
          }
@@ -1175,7 +1508,7 @@ diff --git a/crates/reborn-ui/src/up_next.rs b/crates/reborn-ui/src/up_next.rs
      /// The chosen songs as library indices, in the list's order.
      fn chosen_songs(&self, m: &AppModel, tracks: &[Track]) -> Vec<usize> {
          let Some(selection) = self.selecting(m) else {
-@@ -432,6 +499,18 @@
+@@ -432,6 +501,18 @@
                  .filter_map(|i| self.library_index(tracks, &m.queue[i]))
                  .collect();
          }
@@ -1194,10 +1527,26 @@ diff --git a/crates/reborn-ui/src/up_next.rs b/crates/reborn-ui/src/up_next.rs
          let chosen: std::collections::HashSet<usize> = selection
              .keys
              .iter()
-@@ -461,6 +540,81 @@
+@@ -461,6 +542,97 @@
          menu_key: &str,
      ) -> Effect {
          Self::close_modal(m);
++        if menu_key == "sel_trash" {
++            if self.selection_library_stamp != Some(crate::library_stamp(&m.library.tracks)) {
++                self.selection = None;
++                self.flash("Library changed; select songs again");
++                return Effect::None;
++            }
++            let songs: Vec<_> = self.chosen_songs(m, tracks).into_iter()
++                .filter_map(|i| tracks.get(i))
++                .filter(|t| t.is_music() && !t.is_radio())
++                .map(reborn_core::TrashTrack::from).collect();
++            let effect = self.ask_trash_move(m, songs);
++            if self.trash_pending.is_some() && m.navigation.modal == Some(Modal::Confirm(ConfirmAction::TrashMove)) {
++                self.selection = None;
++            }
++            return effect;
++        }
 +        if m.screen == Screen::Playlist && self.selecting(m).is_some() {
 +            match menu_key {
 +                "sel_playlist_unmatched" => {
@@ -1276,6 +1625,115 @@ diff --git a/crates/reborn-ui/src/up_next.rs b/crates/reborn-ui/src/up_next.rs
          let effect = match menu_key {
              "sel_next" if m.screen == Screen::Queue => {
                  Effect::QueueEntriesNext(self.chosen_entries(m))
+diff --git a/app/reborn/src/runtime/queue.rs b/app/reborn/src/runtime/queue.rs
+--- a/app/reborn/src/runtime/queue.rs
++++ b/app/reborn/src/runtime/queue.rs
+@@ -2,6 +2,94 @@
+ use crate::*;
+ 
+ impl Runtime {
++    /// First device-facing version: storage writes happen while playback is
++    /// paused/stopped, never in parallel with a library scan or transfer.
++    pub(crate) fn trash_request(&mut self, request: reborn_core::TrashRequest) -> Result<(), String> {
++        use reborn_core::TrashRequest as R;
++        use reborn_platform::storage;
++        let music = self.model.settings.music_directory.clone();
++        let refresh = |ui: &mut Ui| {
++            let listing = storage::list_trash(&music);
++            ui.trash_entries = listing.entries;
++            ui.trash_warnings = listing.warnings;
++        };
++        if matches!(&request, R::Refresh) {
++            refresh(&mut self.ui);
++            self.dirty.mark_render();
++            return Ok(());
++        }
++        if self.model.library.scanning || self.pending_reconfiguration.is_some()
++            || self.model.platform.busy.is_some() || !self.ui.share.address.is_empty()
++            || storage::usb_changes().1
++            || matches!(self.model.playback, PlaybackState::Playing | PlaybackState::Buffering)
++        {
++            return Err("Pause playback and finish scans or transfers before editing Trash".into());
++        }
++        let mut moved = Vec::new();
++        let mut count = 0usize;
++        let mut failure = None;
++        match request {
++            R::Refresh => unreachable!(),
++            R::Move(songs) => {
++                if songs.is_empty() || songs.len() > reborn_core::MAX_TRASH_BATCH {
++                    return Err("Invalid Trash selection".into());
++                }
++                let mut tracks = Vec::new();
++                for song in &songs {
++                    let t = self.model.library.tracks.iter().find(|t| song.matches(t) && t.is_music() && !t.is_radio())
++                        .ok_or("A selected song changed; select it again")?;
++                    if self.model.current().is_some_and(|c| c.path == t.path && c.source_id == t.source_id) {
++                        return Err("Choose another current song before moving this one".into());
++                    }
++                    tracks.push(t.clone());
++                }
++                for track in tracks {
++                    match storage::move_to_trash(&track, &music) {
++                        Ok(_) => { count += 1; moved.push(reborn_core::TrashTrack::from(&track)); }
++                        Err(e) => { failure = Some(e); break; }
++                    }
++                }
++            }
++            R::Restore(entry) => {
++                match storage::restore_trash_entry(&entry, &music) {
++                    Ok(()) => count = 1,
++                    Err(e) => failure = Some(e),
++                }
++            }
++            R::Purge(entries) => {
++                for entry in entries {
++                    match storage::purge_trash_entry(&entry, &music) {
++                        Ok(()) => count += 1,
++                        Err(e) => { failure = Some(e); break; }
++                    }
++                }
++            }
++        }
++        // Unqueue every occurrence; the current file was refused above.
++        if !moved.is_empty() {
++            let ids: Vec<_> = self.model.queue.iter().zip(&self.model.queue_entry_ids)
++                .filter_map(|(t, id)| moved.iter().any(|s| s.matches(t)).then_some(*id)).collect();
++            self.model.remove_entries(&ids);
++            self.upcoming_changed();
++            // Replace the vector so library caches see a new allocation.
++            self.model.library.tracks = self.model.library.tracks.iter()
++                .filter(|t| !moved.iter().any(|s| s.matches(t))).cloned().collect();
++            self.ui.invalidate_catalog();
++            self.checkpoint();
++        }
++        refresh(&mut self.ui);
++        // Refresh even on partial failure (e.g. a rename succeeded but sync
++        // failed). The scanner is the authority for the on-disk library.
++        let scan = self.on_scan_library();
++        self.dirty.mark_render();
++        if let Some(error) = failure {
++            return Err(format!("{count} completed; {error}"));
++        }
++        scan?;
++        self.ui.flash(format!("{count} Trash operation(s) completed"));
++        Ok(())
++    }
++
+     /// Playlist requests from the Playlist screens and song menus.
+     pub(crate) fn playlist(&mut self, request: reborn_core::PlaylistRequest) -> Result<(), String> {
+         use reborn_core::PlaylistRequest as R;
+diff --git a/app/reborn/src/runtime/effects.rs b/app/reborn/src/runtime/effects.rs
+--- a/app/reborn/src/runtime/effects.rs
++++ b/app/reborn/src/runtime/effects.rs
+@@ -151,6 +151,7 @@
+                 self.checkpoint();
+             }
+             Effect::Playlist(request) => self.playlist(*request)?,
++            Effect::Trash(request) => self.trash_request(*request)?,
+             Effect::SetCodecPreference(preference) => self.on_set_codec_preference(preference)?,
+             Effect::WifiDisconnect => self
+                 .wifi
 diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
 --- a/crates/reborn-ui/src/tests.rs
 +++ b/crates/reborn-ui/src/tests.rs
@@ -1407,7 +1865,7 @@ diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
      assert!(!now.iter().any(|l| l.contains("as Playlist")));
      // An album, a playlist and a playlist's song.
      let mut m = app(Screen::Albums);
-@@ -7807,6 +7856,102 @@
+@@ -7807,6 +7856,141 @@
      })
      .unwrap();
      assert_eq!(old.shuffle_mode(), ShuffleMode::Songs);
@@ -1452,6 +1910,45 @@ diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
 +        Effect::Playlist(Box::new(PlaylistRequest::Edit {
 +            path, edit: PlaylistEdit::Undo, create: false,
 +        })));
++}
++
++#[test]
++fn starpop_trash_requires_confirmation_and_preserves_exact_identity() {
++    use reborn_core::{TrashEntry, TrashRequest, TrashTrack};
++    let (mut ui, mut m) = playlists_app();
++    m.screen = Screen::TrackInfo;
++    m.playback = PlaybackState::Paused;
++    m.queue.clear();
++    let song = m.library.tracks[1].clone();
++    ui.open_track_info(&mut m, &song);
++    assert_eq!(select_key(&mut ui, &mut m, "starpop_trash_song"), Effect::None);
++    assert_eq!(m.navigation.modal, Some(Modal::Confirm(ConfirmAction::TrashMove)));
++    let rows = ui.modal_rows_public(&m, &m.library.tracks);
++    m.navigation.modal_focus = rows.iter().position(|r| r.key == "cancel").unwrap();
++    assert_eq!(ui.model_action(&mut m, Action::Select), Effect::None);
++    assert!(ui.trash_pending.is_none());
++    select_key(&mut ui, &mut m, "starpop_trash_song");
++    let rows = ui.modal_rows_public(&m, &m.library.tracks);
++    m.navigation.modal_focus = rows.iter().position(|r| r.key == "confirm").unwrap();
++    assert_eq!(ui.model_action(&mut m, Action::Select),
++        Effect::Trash(Box::new(TrashRequest::Move(vec![TrashTrack::from(&song)]))));
++    m.screen = Screen::SettingsLibrary;
++    m.navigation.filter.clear();
++    assert_eq!(select_key(&mut ui, &mut m, "starpop_trash_open"),
++        Effect::Trash(Box::new(TrashRequest::Refresh)));
++    let entry = TrashEntry {
++        id: "123456789012345678901234567890ab".into(), source_id: "internal".into(),
++        relative: "Album/Song.flac".into(), title: "Song".into(), artist: "Artist".into(),
++        size: 100, mtime: 10, deleted_at: 20,
++    };
++    ui.trash_entries = vec![entry.clone()];
++    select_key(&mut ui, &mut m, &format!("starpop_trash_entry:{}:{}", entry.source_id, entry.id));
++    select_key(&mut ui, &mut m, "starpop_trash_purge");
++    assert_eq!(m.navigation.modal, Some(Modal::Confirm(ConfirmAction::TrashPurge)));
++    let rows = ui.modal_rows_public(&m, &m.library.tracks);
++    m.navigation.modal_focus = rows.iter().position(|r| r.key == "confirm").unwrap();
++    assert_eq!(ui.model_action(&mut m, Action::Select),
++        Effect::Trash(Box::new(TrashRequest::Purge(vec![entry]))));
 +}
 +
 +#[test]
@@ -1510,129 +2007,16 @@ diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
  }
  
  #[test]
-diff --git a/crates/reborn-ui/src/skin/tests.rs b/crates/reborn-ui/src/skin/tests.rs
---- a/crates/reborn-ui/src/skin/tests.rs
-+++ b/crates/reborn-ui/src/skin/tests.rs
-@@ -793,10 +793,10 @@
-     m.screen = Screen::TrackInfo;
-     let page = crate::pages::page(&crate::Ui::default(), &m, &tracks);
-     let format = |page: &crate::pages::Page| {
--        page.facts
-+        page.rows
-             .iter()
--            .find(|(label, _)| label == "Format")
--            .map(|(_, value)| value.clone())
-+            .find(|row| row.label == "Format")
-+            .map(|row| row.secondary.clone())
-     };
-     assert_eq!(format(&page).as_deref(), Some("MP3 · 44.1 kHz · 320 kbps"));
-     // Unknown (0): no number, and nothing in the skin field.
-diff --git a/Cargo.lock b/Cargo.lock
---- a/Cargo.lock
-+++ b/Cargo.lock
-@@ -310,6 +310,7 @@
-  "libc",
-  "reborn-core",
-  "reborn-observability",
-+ "rustix",
-  "serde",
-  "serde_json",
-  "y2p-contract",
-diff --git a/crates/reborn-platform/Cargo.toml b/crates/reborn-platform/Cargo.toml
---- a/crates/reborn-platform/Cargo.toml
-+++ b/crates/reborn-platform/Cargo.toml
-@@ -9,6 +9,7 @@
- serde_json.workspace = true
- libc.workspace = true
- dbus.workspace = true
-+rustix = { version = "=1.1.3", features = ["fs"] }
- reborn-core = { path = "../reborn-core" }
- y2p-contract = { path = "../y2p-contract" }
- reborn-observability = { path = "../reborn-observability" }
-diff --git a/crates/reborn-platform/src/storage.rs b/crates/reborn-platform/src/storage.rs
---- a/crates/reborn-platform/src/storage.rs
-+++ b/crates/reborn-platform/src/storage.rs
-@@ -1,5 +1,7 @@
- #![forbid(unsafe_code)]
- use reborn_core::{MediaSource, Source, Track};
-+mod trash;
-+pub use trash::{list_trash, move_to_trash, purge_trash_entry, restore_trash_entry, TrashEntry, TrashListing};
- use std::{
-     fs,
-     os::fd::AsRawFd,
-@@ -228,31 +230,31 @@
- /// Validate the live card claim and pin a regular file before decoder admission.
- /// Keep this value alive for the decoder's lifetime, including queued tracks.
- pub fn pin_track(track: &Track, music: &Path) -> Result<PinnedTrack, String> {
--    let current_sources = || {
--        let mut current = sources(music);
--        // Desktop/headless fixtures use an explicit directory without Y2DATA.
--        // Managed Y2 media always requires its real platform mount/claim.
--        if !platform_manages_media() && !current.iter().any(|s| s.id == "internal") {
--            current.push(Source {
--                id: "internal".into(),
--                kind: MediaSource::Internal,
--                root: music.into(),
--                mount: "configured directory".into(),
--                mount_id: None,
--                online: music.is_dir(),
--            });
--        }
--        current
--    };
--    let source = current_sources()
-+    let source = available_sources(music)
-         .into_iter()
-         .find(|s| s.online && s.id == track.source_id)
-         .ok_or("track source unavailable")?;
-     let pinned = pin_source_path(track, &source)?;
--    if !current_sources().contains(&source) {
-+    if !available_sources(music).contains(&source) {
-         return Err("track source changed during open".into());
-     }
-     Ok(pinned)
-+}
-+fn available_sources(music: &Path) -> Vec<Source> {
-+    let mut current = sources(music);
-+    // Desktop/headless fixtures use an explicit directory without Y2DATA.
-+    // Managed Y2 media always requires its real platform mount/claim.
-+    if !platform_manages_media() && !current.iter().any(|s| s.id == "internal") {
-+        current.push(Source {
-+            id: "internal".into(),
-+            kind: MediaSource::Internal,
-+            root: music.into(),
-+            mount: "configured directory".into(),
-+            mount_id: None,
-+            online: music.is_dir(),
-+        });
-+    }
-+    current
- }
- #[derive(Clone, Debug)]
- pub struct Mount {
-diff --git a/crates/reborn-library/src/lib.rs b/crates/reborn-library/src/lib.rs
---- a/crates/reborn-library/src/lib.rs
-+++ b/crates/reborn-library/src/lib.rs
-@@ -1253,7 +1253,7 @@
- /// Folders macOS keeps on removable media (search index, change log, bin).
- /// They never hold the owner's music and are often unreadable.
- pub fn system_folder(name: &std::ffi::OsStr) -> bool {
--    matches!(
-+    name.as_encoded_bytes().eq_ignore_ascii_case(b".starpop-trash") || matches!(
-         name.as_encoded_bytes(),
-         b".Spotlight-V100" | b".fseventsd" | b".Trashes" | b".TemporaryItems"
-     )
 diff --git a/crates/reborn-platform/src/storage/trash.rs b/crates/reborn-platform/src/storage/trash.rs
 new file mode 100644
 --- /dev/null
 +++ b/crates/reborn-platform/src/storage/trash.rs
-@@ -0,0 +1,428 @@
+@@ -0,0 +1,417 @@
 +//! Recoverable song deletion. Each file is renamed on its own filesystem,
 +//! never copied. Paths are confined to verified source directory descriptors;
 +//! restoring cannot overwrite even a newly created destination.
 +use super::*;
 +use rustix::fs::{renameat_with, unlinkat, AtFlags, RenameFlags};
-+use serde::{Deserialize, Serialize};
 +use std::io::{Read, Write};
 +
 +const FOLDER: &str = ".starpop-trash";
@@ -1640,17 +2024,7 @@ new file mode 100644
 +const PAYLOAD: &str = "payload";
 +const MAX_RECORD: u64 = 64 * 1024;
 +
-+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-+pub struct TrashEntry {
-+    pub id: String,
-+    pub source_id: String,
-+    pub relative: PathBuf,
-+    pub title: String,
-+    pub artist: String,
-+    pub size: u64,
-+    pub mtime: i64,
-+    pub deleted_at: u64,
-+}
++pub use reborn_core::TrashEntry;
 +
 +#[derive(Default, Debug)]
 +pub struct TrashListing {
