@@ -504,57 +504,6 @@ diff --git a/crates/reborn-platform/src/playlists.rs b/crates/reborn-platform/sr
          std::fs::remove_dir_all(dir).unwrap();
      }
  }
-diff --git a/app/reborn/src/playlists.rs b/app/reborn/src/playlists.rs
---- a/app/reborn/src/playlists.rs
-+++ b/app/reborn/src/playlists.rs
-@@ -229,8 +229,12 @@
-                 }
-                 Err(e) => return Err(e),
-             };
--            playlist.apply(&edit)?;
--            save(&mut playlist)?;
-+            if created {
-+                playlist.apply(&edit)?;
-+                save(&mut playlist)?;
-+            } else {
-+                files::apply_with_undo(&mut playlist, &edit)?;
-+            }
-             Ok(Reply::Saved { playlist, created })
-         })()
-         .unwrap_or_else(Reply::Failed),
-@@ -392,6 +396,32 @@
-         let mut names: Vec<_> = found.iter().map(|p| p.name.clone()).collect();
-         names.sort();
-         assert_eq!(names, ["Favorites", "Road Trip"]);
-+        std::fs::remove_dir_all(dir).unwrap();
-+    }
-+
-+    #[test]
-+    fn worker_undo_restores_the_actual_playlist_file() {
-+        let dir = std::env::temp_dir().join(format!("starpop-pl-worker-{}", std::process::id()));
-+        let _ = std::fs::remove_dir_all(&dir);
-+        std::fs::create_dir_all(&dir).unwrap();
-+        let path = dir.join("Test.m3u");
-+        let original = b"#EXTM3U\r\n#note\r\na.flac\r\nb.flac\r\n";
-+        std::fs::write(&path, original).unwrap();
-+        let p = files::read(&path).unwrap();
-+        assert!(matches!(run(Job::Edit {
-+            path: path.clone(),
-+            edit: PlaylistEdit::Reorder {
-+                expected: p.entries,
-+                order: vec![1,0],
-+            },
-+            create: false,
-+        }), Reply::Saved { .. }));
-+        assert!(matches!(run(Job::Edit {
-+            path: path.clone(),
-+            edit: PlaylistEdit::Undo,
-+            create: false,
-+        }), Reply::Saved { .. }));
-+        assert_eq!(std::fs::read(&path).unwrap(), original);
-         std::fs::remove_dir_all(dir).unwrap();
-     }
- 
 diff --git a/crates/reborn-ui/src/skin/tests.rs b/crates/reborn-ui/src/skin/tests.rs
 --- a/crates/reborn-ui/src/skin/tests.rs
 +++ b/crates/reborn-ui/src/skin/tests.rs
@@ -594,67 +543,6 @@ diff --git a/crates/reborn-platform/Cargo.toml b/crates/reborn-platform/Cargo.to
  reborn-core = { path = "../reborn-core" }
  y2p-contract = { path = "../y2p-contract" }
  reborn-observability = { path = "../reborn-observability" }
-diff --git a/crates/reborn-platform/src/storage.rs b/crates/reborn-platform/src/storage.rs
---- a/crates/reborn-platform/src/storage.rs
-+++ b/crates/reborn-platform/src/storage.rs
-@@ -1,5 +1,7 @@
- #![forbid(unsafe_code)]
- use reborn_core::{MediaSource, Source, Track};
-+mod trash;
-+pub use trash::{list_trash, move_to_trash, purge_trash_entry, restore_trash_entry, TrashEntry, TrashListing};
- use std::{
-     fs,
-     os::fd::AsRawFd,
-@@ -228,31 +230,31 @@
- /// Validate the live card claim and pin a regular file before decoder admission.
- /// Keep this value alive for the decoder's lifetime, including queued tracks.
- pub fn pin_track(track: &Track, music: &Path) -> Result<PinnedTrack, String> {
--    let current_sources = || {
--        let mut current = sources(music);
--        // Desktop/headless fixtures use an explicit directory without Y2DATA.
--        // Managed Y2 media always requires its real platform mount/claim.
--        if !platform_manages_media() && !current.iter().any(|s| s.id == "internal") {
--            current.push(Source {
--                id: "internal".into(),
--                kind: MediaSource::Internal,
--                root: music.into(),
--                mount: "configured directory".into(),
--                mount_id: None,
--                online: music.is_dir(),
--            });
--        }
--        current
--    };
--    let source = current_sources()
-+    let source = available_sources(music)
-         .into_iter()
-         .find(|s| s.online && s.id == track.source_id)
-         .ok_or("track source unavailable")?;
-     let pinned = pin_source_path(track, &source)?;
--    if !current_sources().contains(&source) {
-+    if !available_sources(music).contains(&source) {
-         return Err("track source changed during open".into());
-     }
-     Ok(pinned)
-+}
-+fn available_sources(music: &Path) -> Vec<Source> {
-+    let mut current = sources(music);
-+    // Desktop/headless fixtures use an explicit directory without Y2DATA.
-+    // Managed Y2 media always requires its real platform mount/claim.
-+    if !platform_manages_media() && !current.iter().any(|s| s.id == "internal") {
-+        current.push(Source {
-+            id: "internal".into(),
-+            kind: MediaSource::Internal,
-+            root: music.into(),
-+            mount: "configured directory".into(),
-+            mount_id: None,
-+            online: music.is_dir(),
-+        });
-+    }
-+    current
- }
- #[derive(Clone, Debug)]
- pub struct Mount {
 diff --git a/crates/reborn-library/src/lib.rs b/crates/reborn-library/src/lib.rs
 --- a/crates/reborn-library/src/lib.rs
 +++ b/crates/reborn-library/src/lib.rs
@@ -1042,104 +930,6 @@ diff --git a/crates/reborn-ui/src/screens.rs b/crates/reborn-ui/src/screens.rs
          Screen::SettingsLibrary => "Library".into(),
          Screen::SettingsDisplay if m.navigation.filter == crate::BATTERY_SAVER => {
              "Battery Saver".into()
-diff --git a/app/reborn/src/runtime/queue.rs b/app/reborn/src/runtime/queue.rs
---- a/app/reborn/src/runtime/queue.rs
-+++ b/app/reborn/src/runtime/queue.rs
-@@ -2,6 +2,94 @@
- use crate::*;
- 
- impl Runtime {
-+    /// First device-facing version: storage writes happen while playback is
-+    /// paused/stopped, never in parallel with a library scan or transfer.
-+    pub(crate) fn trash_request(&mut self, request: reborn_core::TrashRequest) -> Result<(), String> {
-+        use reborn_core::TrashRequest as R;
-+        use reborn_platform::storage;
-+        let music = self.model.settings.music_directory.clone();
-+        let refresh = |ui: &mut Ui| {
-+            let listing = storage::list_trash(&music);
-+            ui.trash_entries = listing.entries;
-+            ui.trash_warnings = listing.warnings;
-+        };
-+        if matches!(&request, R::Refresh) {
-+            refresh(&mut self.ui);
-+            self.dirty.mark_render();
-+            return Ok(());
-+        }
-+        if self.model.library.scanning || self.pending_reconfiguration.is_some()
-+            || self.model.platform.busy.is_some() || !self.ui.share.address.is_empty()
-+            || storage::usb_changes().1
-+            || matches!(self.model.playback, PlaybackState::Playing | PlaybackState::Buffering)
-+        {
-+            return Err("Pause playback and finish scans or transfers before editing Trash".into());
-+        }
-+        let mut moved = Vec::new();
-+        let mut count = 0usize;
-+        let mut failure = None;
-+        match request {
-+            R::Refresh => unreachable!(),
-+            R::Move(songs) => {
-+                if songs.is_empty() || songs.len() > reborn_core::MAX_TRASH_BATCH {
-+                    return Err("Invalid Trash selection".into());
-+                }
-+                let mut tracks = Vec::new();
-+                for song in &songs {
-+                    let t = self.model.library.tracks.iter().find(|t| song.matches(t) && t.is_music() && !t.is_radio())
-+                        .ok_or("A selected song changed; select it again")?;
-+                    if self.model.current().is_some_and(|c| c.path == t.path && c.source_id == t.source_id) {
-+                        return Err("Choose another current song before moving this one".into());
-+                    }
-+                    tracks.push(t.clone());
-+                }
-+                for track in tracks {
-+                    match storage::move_to_trash(&track, &music) {
-+                        Ok(_) => { count += 1; moved.push(reborn_core::TrashTrack::from(&track)); }
-+                        Err(e) => { failure = Some(e); break; }
-+                    }
-+                }
-+            }
-+            R::Restore(entry) => {
-+                match storage::restore_trash_entry(&entry, &music) {
-+                    Ok(()) => count = 1,
-+                    Err(e) => failure = Some(e),
-+                }
-+            }
-+            R::Purge(entries) => {
-+                for entry in entries {
-+                    match storage::purge_trash_entry(&entry, &music) {
-+                        Ok(()) => count += 1,
-+                        Err(e) => { failure = Some(e); break; }
-+                    }
-+                }
-+            }
-+        }
-+        // Unqueue every occurrence; the current file was refused above.
-+        if !moved.is_empty() {
-+            let ids: Vec<_> = self.model.queue.iter().zip(&self.model.queue_entry_ids)
-+                .filter_map(|(t, id)| moved.iter().any(|s| s.matches(t)).then_some(*id)).collect();
-+            self.model.remove_entries(&ids);
-+            self.upcoming_changed();
-+            // Replace the vector so library caches see a new allocation.
-+            self.model.library.tracks = self.model.library.tracks.iter()
-+                .filter(|t| !moved.iter().any(|s| s.matches(t))).cloned().collect();
-+            self.ui.invalidate_catalog();
-+            self.checkpoint();
-+        }
-+        refresh(&mut self.ui);
-+        // Refresh even on partial failure (e.g. a rename succeeded but sync
-+        // failed). The scanner is the authority for the on-disk library.
-+        let scan = self.on_scan_library();
-+        self.dirty.mark_render();
-+        if let Some(error) = failure {
-+            return Err(format!("{count} completed; {error}"));
-+        }
-+        scan?;
-+        self.ui.flash(format!("{count} Trash operation(s) completed"));
-+        Ok(())
-+    }
-+
-     /// Playlist requests from the Playlist screens and song menus.
-     pub(crate) fn playlist(&mut self, request: reborn_core::PlaylistRequest) -> Result<(), String> {
-         use reborn_core::PlaylistRequest as R;
 diff --git a/app/reborn/src/runtime/effects.rs b/app/reborn/src/runtime/effects.rs
 --- a/app/reborn/src/runtime/effects.rs
 +++ b/app/reborn/src/runtime/effects.rs
@@ -1151,428 +941,6 @@ diff --git a/app/reborn/src/runtime/effects.rs b/app/reborn/src/runtime/effects.
              Effect::SetCodecPreference(preference) => self.on_set_codec_preference(preference)?,
              Effect::WifiDisconnect => self
                  .wifi
-diff --git a/crates/reborn-platform/src/storage/trash.rs b/crates/reborn-platform/src/storage/trash.rs
-new file mode 100644
---- /dev/null
-+++ b/crates/reborn-platform/src/storage/trash.rs
-@@ -0,0 +1,417 @@
-+//! Recoverable song deletion. Each file is renamed on its own filesystem,
-+//! never copied. Paths are confined to verified source directory descriptors;
-+//! restoring cannot overwrite even a newly created destination.
-+use super::*;
-+use rustix::fs::{renameat_with, unlinkat, AtFlags, RenameFlags};
-+use std::io::{Read, Write};
-+
-+const FOLDER: &str = ".starpop-trash";
-+const RECORD: &str = "record.json";
-+const PAYLOAD: &str = "payload";
-+const MAX_RECORD: u64 = 64 * 1024;
-+
-+pub use reborn_core::TrashEntry;
-+
-+#[derive(Default, Debug)]
-+pub struct TrashListing {
-+    pub entries: Vec<TrashEntry>,
-+    /// Damaged or unavailable records stay on disk; never purge them blindly.
-+    pub warnings: Vec<String>,
-+}
-+
-+fn err(e: impl std::fmt::Display) -> String {
-+    e.to_string()
-+}
-+
-+fn fd_path(dir: &fs::File) -> PathBuf {
-+    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
-+}
-+
-+fn root(source: &Source) -> Result<fs::File, String> {
-+    if !source.online {
-+        return Err("Storage unavailable".into());
-+    }
-+    let dir = fs::OpenOptions::new()
-+        .read(true)
-+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-+        .open(&source.root).map_err(err)?;
-+    if let Some(id) = source.mount_id {
-+        if descriptor_mount(&dir)? != id {
-+            return Err("Storage mount changed".into());
-+        }
-+    }
-+    Ok(dir)
-+}
-+
-+fn child_dir(parent: &fs::File, name: &std::ffi::OsStr) -> Result<fs::File, String> {
-+    let dir = fs::OpenOptions::new()
-+        .read(true)
-+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-+        .open(fd_path(parent).join(name)).map_err(err)?;
-+    if dir.metadata().map_err(err)?.dev() != parent.metadata().map_err(err)?.dev()
-+        || descriptor_mount(&dir)? != descriptor_mount(parent)?
-+    {
-+        return Err("Path crosses storage filesystem".into());
-+    }
-+    Ok(dir)
-+}
-+
-+fn trash_dir(root: &fs::File, create: bool) -> Result<Option<fs::File>, String> {
-+    let path = fd_path(root).join(FOLDER);
-+    match fs::symlink_metadata(&path) {
-+        Ok(meta) if !meta.is_dir() => return Err("Trash folder is not a directory".into()),
-+        Ok(_) => {}
-+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-+            if !create {
-+                return Ok(None);
-+            }
-+            fs::create_dir(&path).map_err(err)?;
-+            root.sync_all().map_err(err)?;
-+        }
-+        Err(e) => return Err(err(e)),
-+    }
-+    child_dir(root, std::ffi::OsStr::new(FOLDER)).map(Some)
-+}
-+
-+fn valid_relative(path: &Path) -> bool {
-+    let mut parts = path.components();
-+    let Some(std::path::Component::Normal(first)) = parts.next() else {
-+        return false;
-+    };
-+    !first.as_encoded_bytes().eq_ignore_ascii_case(FOLDER.as_bytes())
-+        && parts.all(|p| matches!(p, std::path::Component::Normal(_)))
-+}
-+
-+fn valid_id(id: &str) -> bool {
-+    id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-+}
-+
-+fn original_parent(root: &fs::File, path: &Path) -> Result<fs::File, String> {
-+    if !valid_relative(path) {
-+        return Err("Invalid original music path".into());
-+    }
-+    let mut dir = root.try_clone().map_err(err)?;
-+    let parent = path.parent().ok_or("Invalid original music path")?;
-+    for part in parent.components() {
-+        dir = child_dir(&dir, part.as_os_str())?;
-+    }
-+    Ok(dir)
-+}
-+
-+fn revision(meta: &fs::Metadata, size: u64, mtime: i64) -> bool {
-+    meta.is_file() && meta.len() == size
-+        && meta.modified().ok()
-+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-+            .is_some_and(|t| t.as_nanos().min(i64::MAX as u128) as i64 == mtime)
-+}
-+
-+fn read_entry(dir: &fs::File, id: &str, source: &Source) -> Result<TrashEntry, String> {
-+    let file = source_file(dir, std::ffi::OsStr::new(RECORD))?;
-+    if file.metadata().map_err(err)?.len() > MAX_RECORD {
-+        return Err("Trash record is too large".into());
-+    }
-+    let mut bytes = Vec::new();
-+    file.take(MAX_RECORD + 1).read_to_end(&mut bytes).map_err(err)?;
-+    if bytes.len() as u64 > MAX_RECORD {
-+        return Err("Trash record is too large".into());
-+    }
-+    let entry: TrashEntry = serde_json::from_slice(&bytes).map_err(err)?;
-+    if entry.id != id || entry.source_id != source.id || !valid_relative(&entry.relative) {
-+        return Err("Trash record does not belong to this storage".into());
-+    }
-+    let payload = source_file(dir, std::ffi::OsStr::new(PAYLOAD))?;
-+    if !revision(&payload.metadata().map_err(err)?, entry.size, entry.mtime) {
-+        return Err("Trash file has changed".into());
-+    }
-+    Ok(entry)
-+}
-+
-+// Remove only the two files/directories we own. Never recursively remove a
-+// directory or follow symlinks. A leftover record with no payload is harmless.
-+fn cleanup(trash: &fs::File, dir: &fs::File, id: &str) {
-+    let _ = unlinkat(dir, RECORD, AtFlags::empty());
-+    let _ = dir.sync_all();
-+    let _ = unlinkat(trash, id, AtFlags::REMOVEDIR);
-+    let _ = trash.sync_all();
-+}
-+
-+fn move_pinned(track: &Track, pinned: &PinnedTrack) -> Result<TrashEntry, String> {
-+    if !track.online || track.is_radio() || track.book || track.is_video()
-+        || pinned.source.id != track.source_id || pinned.logical_path != track.path
-+        || !pinned.matches_revision(track.size, track.mtime) || !pinned.is_current()
-+    {
-+        return Err("Song or storage changed; refresh the library first".into());
-+    }
-+    let source = &pinned.source;
-+    let relative = track.path.strip_prefix(&source.root).map_err(err)?.to_owned();
-+    if !valid_relative(&relative) {
-+        return Err("Song is outside the music storage".into());
-+    }
-+    let name = relative.file_name().ok_or("Invalid music file name")?;
-+    let source_root = root(source)?;
-+    if descriptor_mount(&source_root)? != descriptor_mount(&pinned._parent)? {
-+        return Err("Song storage changed".into());
-+    }
-+    let trash = trash_dir(&source_root, true)?.ok_or("Trash folder unavailable")?;
-+    let id = format!("{:016x}{:016x}", crate::random_u64(), crate::random_u64());
-+    let entry = TrashEntry {
-+        id: id.clone(),
-+        source_id: source.id.clone(),
-+        relative: relative.clone(),
-+        title: track.title.clone(),
-+        artist: track.artist.clone(),
-+        size: track.size,
-+        mtime: track.mtime,
-+        deleted_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-+            .map_or(0, |t| t.as_secs()),
-+    };
-+    let bytes = serde_json::to_vec(&entry).map_err(err)?;
-+    if bytes.len() as u64 > MAX_RECORD {
-+        return Err("Song metadata is too large".into());
-+    }
-+    fs::create_dir(fd_path(&trash).join(&id)).map_err(err)?;
-+    let dir = child_dir(&trash, std::ffi::OsStr::new(&id))?;
-+    let prepared = (|| -> Result<(), String> {
-+        let mut record = fs::OpenOptions::new().write(true).create_new(true)
-+            .mode(0o600).open(fd_path(&dir).join(RECORD)).map_err(err)?;
-+        record.write_all(&bytes).map_err(err)?;
-+        record.sync_all().map_err(err)?;
-+        dir.sync_all().map_err(err)?;
-+        trash.sync_all().map_err(err)?;
-+        if !pinned.is_current() {
-+            return Err("Song or storage changed".into());
-+        }
-+        renameat_with(&pinned._parent, name, &dir, PAYLOAD, RenameFlags::NOREPLACE)
-+            .map_err(|e| format!("Couldn't move song to Trash: {e}"))?;
-+        Ok(())
-+    })();
-+    if let Err(e) = prepared {
-+        cleanup(&trash, &dir, &id);
-+        return Err(e);
-+    }
-+    // Check the object moved is the pinned one. A concurrent external change
-+    // must never turn into a deletion of a different song.
-+    let correct = source_file(&dir, std::ffi::OsStr::new(PAYLOAD)).ok()
-+        .and_then(|f| f.metadata().ok())
-+        .is_some_and(|m| m.dev() == pinned.revision.dev()
-+            && m.ino() == pinned.revision.ino()
-+            && revision(&m, entry.size, entry.mtime));
-+    if !correct {
-+        if renameat_with(&dir, PAYLOAD, &pinned._parent, name, RenameFlags::NOREPLACE).is_ok() {
-+            let _ = pinned._parent.sync_all();
-+            cleanup(&trash, &dir, &id);
-+        }
-+        return Err("Song changed during move; check the original folder and Trash".into());
-+    }
-+    dir.sync_all().and_then(|()| pinned._parent.sync_all())
-+        .map_err(|e| format!("Song moved to Trash but sync failed: {e}"))?;
-+    Ok(entry)
-+}
-+
-+fn entry_dir(source: &Source, expected: &TrashEntry)
-+    -> Result<(fs::File, fs::File, fs::File), String>
-+{
-+    if expected.source_id != source.id || !valid_id(&expected.id) {
-+        return Err("Trash entry belongs to another storage".into());
-+    }
-+    let root = root(source)?;
-+    let trash = trash_dir(&root, false)?.ok_or("Trash is unavailable")?;
-+    let dir = child_dir(&trash, std::ffi::OsStr::new(&expected.id))?;
-+    if &read_entry(&dir, &expected.id, source)? != expected {
-+        return Err("Trash entry changed; reopen Trash".into());
-+    }
-+    Ok((root, trash, dir))
-+}
-+
-+fn restore_from(source: &Source, entry: &TrashEntry) -> Result<(), String> {
-+    let (root, trash, dir) = entry_dir(source, entry)?;
-+    let parent = original_parent(&root, &entry.relative)?;
-+    let name = entry.relative.file_name().ok_or("Invalid original file name")?;
-+    // NOREPLACE is essential on both ext4 and exFAT: if the kernel cannot
-+    // guarantee it, refuse rather than using an overwriting rename.
-+    renameat_with(&dir, PAYLOAD, &parent, name, RenameFlags::NOREPLACE)
-+        .map_err(|e| format!("Couldn't restore without overwriting: {e}"))?;
-+    parent.sync_all().and_then(|()| dir.sync_all())
-+        .map_err(|e| format!("Song restored but sync failed: {e}"))?;
-+    cleanup(&trash, &dir, &entry.id);
-+    Ok(())
-+}
-+
-+fn purge_from(source: &Source, entry: &TrashEntry) -> Result<(), String> {
-+    let (_, trash, dir) = entry_dir(source, entry)?;
-+    unlinkat(&dir, PAYLOAD, AtFlags::empty()).map_err(err)?;
-+    dir.sync_all().map_err(err)?;
-+    cleanup(&trash, &dir, &entry.id);
-+    Ok(())
-+}
-+
-+fn list_source(source: &Source, out: &mut TrashListing) -> Result<(), String> {
-+    let root = root(source)?;
-+    let Some(trash) = trash_dir(&root, false)? else {
-+        return Ok(());
-+    };
-+    for item in fs::read_dir(fd_path(&trash)).map_err(err)? {
-+        let item = item.map_err(err)?;
-+        let name = item.file_name();
-+        let Some(id) = name.to_str().filter(|s| valid_id(s)) else { continue };
-+        let dir = match child_dir(&trash, &name) {
-+            Ok(dir) => dir,
-+            Err(e) => {
-+                out.warnings.push(format!("Trash entry {id}: {e}"));
-+                continue;
-+            }
-+        };
-+        // A power cut before moving the payload or after restoring it may
-+        // leave only the record. Keep it out of the list; no audio is there.
-+        if matches!(fs::symlink_metadata(fd_path(&dir).join(PAYLOAD)),
-+            Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-+        {
-+            continue;
-+        }
-+        match read_entry(&dir, id, source) {
-+            Ok(entry) => out.entries.push(entry),
-+            Err(e) => out.warnings.push(format!("Trash entry {id}: {e}")),
-+        }
-+    }
-+    Ok(())
-+}
-+
-+struct WriteWindow(bool);
-+impl Drop for WriteWindow {
-+    fn drop(&mut self) {
-+        if self.0 {
-+            let _ = crate::client::sd_write_window(false);
-+        }
-+    }
-+}
-+
-+fn with_source_write<T>(music: &Path, source_id: &str,
-+    f: impl FnOnce(&Source) -> Result<T, String>) -> Result<T, String>
-+{
-+    if usb_changes().1 {
-+        return Err("Wait for USB transfers to finish".into());
-+    }
-+    let source = available_sources(music).into_iter()
-+        .find(|s| s.online && s.id == source_id).ok_or("Storage unavailable")?;
-+    let sd = matches!(&source.kind, MediaSource::SdCard(_));
-+    if sd {
-+        crate::client::sd_write_window(true)?;
-+    }
-+    let _window = WriteWindow(sd);
-+    if usb_changes().1 || !available_sources(music).contains(&source) {
-+        return Err("Storage changed or is in use by USB".into());
-+    }
-+    f(&source)
-+}
-+
-+/// Move a verified, unchanged audio file into recoverable storage.
-+pub fn move_to_trash(track: &Track, music: &Path) -> Result<TrashEntry, String> {
-+    with_source_write(music, &track.source_id, |source| {
-+        let pinned = pin_track(track, music)?;
-+        if &pinned.source != source {
-+            return Err("Storage changed".into());
-+        }
-+        move_pinned(track, &pinned)
-+    })
-+}
-+
-+/// Read only the online storages' trash. Detached SD cards are never guessed.
-+pub fn list_trash(music: &Path) -> TrashListing {
-+    let mut out = TrashListing::default();
-+    for source in available_sources(music).into_iter().filter(|s| s.online) {
-+        if let Err(e) = list_source(&source, &mut out) {
-+            out.warnings.push(format!("{}: {e}", source.id));
-+        }
-+    }
-+    out.entries.sort_by(|a,b| b.deleted_at.cmp(&a.deleted_at).then_with(|| a.id.cmp(&b.id)));
-+    out
-+}
-+
-+pub fn restore_trash_entry(entry: &TrashEntry, music: &Path) -> Result<(), String> {
-+    with_source_write(music, &entry.source_id, |source| restore_from(source, entry))
-+}
-+
-+/// For an explicitly confirmed permanent deletion from Trash only.
-+pub fn purge_trash_entry(entry: &TrashEntry, music: &Path) -> Result<(), String> {
-+    with_source_write(music, &entry.source_id, |source| purge_from(source, entry))
-+}
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+    fn fixture(label: &str) -> (PathBuf, Source, Track) {
-+        let dir = std::env::temp_dir().join(format!("starpop-trash-{label}-{}", crate::random_u64()));
-+        fs::create_dir_all(dir.join("Album")).unwrap();
-+        let path = dir.join("Album/song.flac");
-+        fs::write(&path, b"test audio bytes").unwrap();
-+        let meta = fs::metadata(&path).unwrap();
-+        let source = Source {
-+            id: "internal".into(), kind: MediaSource::Internal,
-+            root: dir.clone(), mount: "fixture".into(), mount_id: None, online: true,
-+        };
-+        let track = Track {
-+            source_id: source.id.clone(), path, title: "Song".into(), online: true,
-+            size: meta.len(),
-+            mtime: meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as i64,
-+            ..Default::default()
-+        };
-+        (dir, source, track)
-+    }
-+
-+    #[test]
-+    fn move_preserves_inode_and_bytes_restore_never_overwrites() {
-+        let (dir, source, track) = fixture("restore");
-+        let pinned = pin_source_path(&track, &source).unwrap();
-+        let entry = move_pinned(&track, &pinned).unwrap();
-+        assert!(!track.path.exists());
-+        let payload = dir.join(FOLDER).join(&entry.id).join(PAYLOAD);
-+        assert_eq!(fs::metadata(&payload).unwrap().ino(), pinned.revision.ino());
-+        assert_eq!(fs::read(&payload).unwrap(), b"test audio bytes");
-+        let mut out = TrashListing::default();
-+        list_source(&source, &mut out).unwrap();
-+        assert_eq!(out.entries, vec![entry.clone()]);
-+        fs::write(&track.path, b"new file").unwrap();
-+        assert!(restore_from(&source, &entry).is_err());
-+        assert_eq!(fs::read(&track.path).unwrap(), b"new file");
-+        assert!(payload.exists());
-+        fs::remove_file(&track.path).unwrap();
-+        restore_from(&source, &entry).unwrap();
-+        assert_eq!(fs::read(&track.path).unwrap(), b"test audio bytes");
-+        assert!(!payload.exists());
-+        fs::remove_dir_all(dir).unwrap();
-+    }
-+
-+    #[test]
-+    fn changed_song_and_symlink_are_refused() {
-+        let (dir, source, track) = fixture("changed");
-+        let pinned = pin_source_path(&track, &source).unwrap();
-+        fs::write(&track.path, b"changed").unwrap();
-+        assert!(move_pinned(&track, &pinned).is_err());
-+        assert_eq!(fs::read(&track.path).unwrap(), b"changed");
-+        fs::remove_file(&track.path).unwrap();
-+        std::os::unix::fs::symlink("/etc/passwd", &track.path).unwrap();
-+        assert!(pin_source_path(&track, &source).is_err());
-+        fs::remove_dir_all(dir).unwrap();
-+    }
-+
-+    #[test]
-+    fn purge_checks_record_and_source_and_only_unlinks_payload() {
-+        let (dir, source, track) = fixture("purge");
-+        let pinned = pin_source_path(&track, &source).unwrap();
-+        let entry = move_pinned(&track, &pinned).unwrap();
-+        let mut stale = entry.clone();
-+        stale.size += 1;
-+        assert!(purge_from(&source, &stale).is_err());
-+        let mut other = source.clone();
-+        other.id = "different-card".into();
-+        assert!(purge_from(&other, &entry).is_err());
-+        let keep = dir.join("keep.flac");
-+        fs::write(&keep, b"do not delete").unwrap();
-+        purge_from(&source, &entry).unwrap();
-+        assert_eq!(fs::read(&keep).unwrap(), b"do not delete");
-+        let mut out = TrashListing::default();
-+        list_source(&source, &mut out).unwrap();
-+        assert!(out.entries.is_empty());
-+        fs::remove_dir_all(dir).unwrap();
-+    }
-+}
 diff --git a/crates/reborn-ui/src/up_next.rs b/crates/reborn-ui/src/up_next.rs
 --- a/crates/reborn-ui/src/up_next.rs
 +++ b/crates/reborn-ui/src/up_next.rs
@@ -2701,3 +2069,728 @@ diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
  }
  
  #[test]
+diff --git a/crates/reborn-platform/src/storage.rs b/crates/reborn-platform/src/storage.rs
+--- a/crates/reborn-platform/src/storage.rs
++++ b/crates/reborn-platform/src/storage.rs
+@@ -1,5 +1,14 @@
+ #![forbid(unsafe_code)]
+ use reborn_core::{MediaSource, Source, Track};
++mod trash;
++pub use trash::{list_trash, move_to_trash, move_to_trash_batch, purge_trash_entry, purge_trash_batch, restore_trash_entry, TrashEntry, TrashListing};
++
++// The player and playlist worker share the same platform SD write holder.
++// Never let one release a write window while the other is modifying files.
++static MUSIC_WRITE: Mutex<()> = Mutex::new(());
++pub fn try_music_write_guard() -> Result<std::sync::MutexGuard<'static, ()>, String> {
++    MUSIC_WRITE.try_lock().map_err(|_| "Another music file operation is in progress".into())
++}
+ use std::{
+     fs,
+     os::fd::AsRawFd,
+@@ -228,31 +237,31 @@
+ /// Validate the live card claim and pin a regular file before decoder admission.
+ /// Keep this value alive for the decoder's lifetime, including queued tracks.
+ pub fn pin_track(track: &Track, music: &Path) -> Result<PinnedTrack, String> {
+-    let current_sources = || {
+-        let mut current = sources(music);
+-        // Desktop/headless fixtures use an explicit directory without Y2DATA.
+-        // Managed Y2 media always requires its real platform mount/claim.
+-        if !platform_manages_media() && !current.iter().any(|s| s.id == "internal") {
+-            current.push(Source {
+-                id: "internal".into(),
+-                kind: MediaSource::Internal,
+-                root: music.into(),
+-                mount: "configured directory".into(),
+-                mount_id: None,
+-                online: music.is_dir(),
+-            });
+-        }
+-        current
+-    };
+-    let source = current_sources()
++    let source = available_sources(music)
+         .into_iter()
+         .find(|s| s.online && s.id == track.source_id)
+         .ok_or("track source unavailable")?;
+     let pinned = pin_source_path(track, &source)?;
+-    if !current_sources().contains(&source) {
++    if !available_sources(music).contains(&source) {
+         return Err("track source changed during open".into());
+     }
+     Ok(pinned)
++}
++fn available_sources(music: &Path) -> Vec<Source> {
++    let mut current = sources(music);
++    // Desktop/headless fixtures use an explicit directory without Y2DATA.
++    // Managed Y2 media always requires its real platform mount/claim.
++    if !platform_manages_media() && !current.iter().any(|s| s.id == "internal") {
++        current.push(Source {
++            id: "internal".into(),
++            kind: MediaSource::Internal,
++            root: music.into(),
++            mount: "configured directory".into(),
++            mount_id: None,
++            online: music.is_dir(),
++        });
++    }
++    current
+ }
+ #[derive(Clone, Debug)]
+ pub struct Mount {
+diff --git a/app/reborn/src/playlists.rs b/app/reborn/src/playlists.rs
+--- a/app/reborn/src/playlists.rs
++++ b/app/reborn/src/playlists.rs
+@@ -78,13 +78,25 @@
+                     };
+                     // Y2Linux 8.27: the SD card is read-only between writes;
+                     // a change to a playlist on it runs inside a write window.
+-                    let window = on_card(&job)
+-                        && reborn_platform::client::sd_write_window(true).is_ok();
+-                    // A bug on one odd file costs that job, not the player.
+-                    let reply = isolated(|| run(job)).unwrap_or_else(Reply::Failed);
+-                    if window {
+-                        let _ = reborn_platform::client::sd_write_window(false);
+-                    }
++                    // Share the SD write holder with the Trash operation.
++                    // Do not enter or release a second write window concurrently.
++                    let reply = if on_card(&job) {
++                        match reborn_platform::storage::try_music_write_guard() {
++                            Ok(_guard) => {
++                                match reborn_platform::client::sd_write_window(true) {
++                                    Ok(()) => {
++                                        let reply = isolated(|| run(job)).unwrap_or_else(Reply::Failed);
++                                        let _ = reborn_platform::client::sd_write_window(false);
++                                        reply
++                                    }
++                                    Err(e) => Reply::Failed(e),
++                                }
++                            }
++                            Err(e) => Reply::Failed(e),
++                        }
++                    } else {
++                        isolated(|| run(job)).unwrap_or_else(Reply::Failed)
++                    };
+                     known.follow(&reply);
+                     let reply = match reply {
+                         Reply::Failed(error) if error.contains("os error 30") => Reply::Failed(
+@@ -229,8 +241,12 @@
+                 }
+                 Err(e) => return Err(e),
+             };
+-            playlist.apply(&edit)?;
+-            save(&mut playlist)?;
++            if created {
++                playlist.apply(&edit)?;
++                save(&mut playlist)?;
++            } else {
++                files::apply_with_undo(&mut playlist, &edit)?;
++            }
+             Ok(Reply::Saved { playlist, created })
+         })()
+         .unwrap_or_else(Reply::Failed),
+@@ -392,6 +408,32 @@
+         let mut names: Vec<_> = found.iter().map(|p| p.name.clone()).collect();
+         names.sort();
+         assert_eq!(names, ["Favorites", "Road Trip"]);
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[test]
++    fn worker_undo_restores_the_actual_playlist_file() {
++        let dir = std::env::temp_dir().join(format!("starpop-pl-worker-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let path = dir.join("Test.m3u");
++        let original = b"#EXTM3U\r\n#note\r\na.flac\r\nb.flac\r\n";
++        std::fs::write(&path, original).unwrap();
++        let p = files::read(&path).unwrap();
++        assert!(matches!(run(Job::Edit {
++            path: path.clone(),
++            edit: PlaylistEdit::Reorder {
++                expected: p.entries,
++                order: vec![1,0],
++            },
++            create: false,
++        }), Reply::Saved { .. }));
++        assert!(matches!(run(Job::Edit {
++            path: path.clone(),
++            edit: PlaylistEdit::Undo,
++            create: false,
++        }), Reply::Saved { .. }));
++        assert_eq!(std::fs::read(&path).unwrap(), original);
+         std::fs::remove_dir_all(dir).unwrap();
+     }
+ 
+diff --git a/app/reborn/src/runtime/queue.rs b/app/reborn/src/runtime/queue.rs
+--- a/app/reborn/src/runtime/queue.rs
++++ b/app/reborn/src/runtime/queue.rs
+@@ -2,6 +2,85 @@
+ use crate::*;
+ 
+ impl Runtime {
++    /// First device-facing version: storage writes happen while playback is
++    /// paused/stopped, never in parallel with a library scan or transfer.
++    pub(crate) fn trash_request(&mut self, request: reborn_core::TrashRequest) -> Result<(), String> {
++        use reborn_core::TrashRequest as R;
++        use reborn_platform::storage;
++        let music = self.model.settings.music_directory.clone();
++        let refresh = |ui: &mut Ui| {
++            let listing = storage::list_trash(&music);
++            ui.trash_entries = listing.entries;
++            ui.trash_warnings = listing.warnings;
++        };
++        if matches!(&request, R::Refresh) {
++            refresh(&mut self.ui);
++            self.dirty.mark_render();
++            return Ok(());
++        }
++        if self.model.library.scanning || self.pending_reconfiguration.is_some()
++            || self.model.platform.busy.is_some() || !self.ui.share.address.is_empty()
++            || storage::usb_changes().1
++            || matches!(self.model.playback, PlaybackState::Playing | PlaybackState::Buffering)
++        {
++            return Err("Pause playback and finish scans or transfers before editing Trash".into());
++        }
++        let mut moved = Vec::new();
++        let mut count = 0usize;
++        let mut failure = None;
++        match request {
++            R::Refresh => unreachable!(),
++            R::Move(songs) => {
++                if songs.is_empty() || songs.len() > reborn_core::MAX_TRASH_BATCH {
++                    return Err("Invalid Trash selection".into());
++                }
++                let mut tracks = Vec::new();
++                for song in &songs {
++                    let t = self.model.library.tracks.iter().find(|t| song.matches(t) && t.is_music() && !t.is_radio())
++                        .ok_or("A selected song changed; select it again")?;
++                    if self.model.current().is_some_and(|c| c.path == t.path && c.source_id == t.source_id) {
++                        return Err("Choose another current song before moving this one".into());
++                    }
++                    tracks.push(t.clone());
++                }
++                (moved, failure) = storage::move_to_trash_batch(&tracks, &music);
++                count = moved.len();
++            }
++            R::Restore(entry) => {
++                match storage::restore_trash_entry(&entry, &music) {
++                    Ok(()) => count = 1,
++                    Err(e) => failure = Some(e),
++                }
++            }
++            R::Purge(entries) => {
++                (count, failure) = storage::purge_trash_batch(&entries, &music);
++            }
++        }
++        // Unqueue every occurrence; the current file was refused above.
++        if !moved.is_empty() {
++            let ids: Vec<_> = self.model.queue.iter().zip(&self.model.queue_entry_ids)
++                .filter_map(|(t, id)| moved.iter().any(|s| s.matches(t)).then_some(*id)).collect();
++            self.model.remove_entries(&ids);
++            self.upcoming_changed();
++            // Replace the vector so library caches see a new allocation.
++            self.model.library.tracks = self.model.library.tracks.iter()
++                .filter(|t| !moved.iter().any(|s| s.matches(t))).cloned().collect();
++            self.ui.invalidate_catalog();
++            self.checkpoint();
++        }
++        refresh(&mut self.ui);
++        // Refresh even on partial failure (e.g. a rename succeeded but sync
++        // failed). The scanner is the authority for the on-disk library.
++        let scan = self.on_scan_library();
++        self.dirty.mark_render();
++        if let Some(error) = failure {
++            return Err(format!("{count} completed; {error}"));
++        }
++        scan?;
++        self.ui.flash(format!("{count} Trash operation(s) completed"));
++        Ok(())
++    }
++
+     /// Playlist requests from the Playlist screens and song menus.
+     pub(crate) fn playlist(&mut self, request: reborn_core::PlaylistRequest) -> Result<(), String> {
+         use reborn_core::PlaylistRequest as R;
+diff --git a/crates/reborn-platform/src/storage/trash.rs b/crates/reborn-platform/src/storage/trash.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/reborn-platform/src/storage/trash.rs
+@@ -0,0 +1,479 @@
++//! Recoverable song deletion. Each file is renamed on its own filesystem,
++//! never copied. Paths are confined to verified source directory descriptors;
++//! restoring cannot overwrite even a newly created destination.
++use super::*;
++use rustix::fs::{renameat_with, unlinkat, AtFlags, RenameFlags};
++use std::io::{Read, Write};
++
++const FOLDER: &str = ".starpop-trash";
++const RECORD: &str = "record.json";
++const PAYLOAD: &str = "payload";
++const MAX_RECORD: u64 = 64 * 1024;
++
++pub use reborn_core::TrashEntry;
++
++#[derive(Default, Debug)]
++pub struct TrashListing {
++    pub entries: Vec<TrashEntry>,
++    /// Damaged or unavailable records stay on disk; never purge them blindly.
++    pub warnings: Vec<String>,
++}
++
++fn err(e: impl std::fmt::Display) -> String {
++    e.to_string()
++}
++
++fn fd_path(dir: &fs::File) -> PathBuf {
++    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
++}
++
++fn root(source: &Source) -> Result<fs::File, String> {
++    if !source.online {
++        return Err("Storage unavailable".into());
++    }
++    let dir = fs::OpenOptions::new()
++        .read(true)
++        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
++        .open(&source.root).map_err(err)?;
++    if let Some(id) = source.mount_id {
++        if descriptor_mount(&dir)? != id {
++            return Err("Storage mount changed".into());
++        }
++    }
++    Ok(dir)
++}
++
++fn child_dir(parent: &fs::File, name: &std::ffi::OsStr) -> Result<fs::File, String> {
++    let dir = fs::OpenOptions::new()
++        .read(true)
++        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
++        .open(fd_path(parent).join(name)).map_err(err)?;
++    if dir.metadata().map_err(err)?.dev() != parent.metadata().map_err(err)?.dev()
++        || descriptor_mount(&dir)? != descriptor_mount(parent)?
++    {
++        return Err("Path crosses storage filesystem".into());
++    }
++    Ok(dir)
++}
++
++fn trash_dir(root: &fs::File, create: bool) -> Result<Option<fs::File>, String> {
++    let path = fd_path(root).join(FOLDER);
++    match fs::symlink_metadata(&path) {
++        Ok(meta) if !meta.is_dir() => return Err("Trash folder is not a directory".into()),
++        Ok(_) => {}
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
++            if !create {
++                return Ok(None);
++            }
++            fs::create_dir(&path).map_err(err)?;
++            root.sync_all().map_err(err)?;
++        }
++        Err(e) => return Err(err(e)),
++    }
++    child_dir(root, std::ffi::OsStr::new(FOLDER)).map(Some)
++}
++
++fn valid_relative(path: &Path) -> bool {
++    let mut parts = path.components();
++    let Some(std::path::Component::Normal(first)) = parts.next() else {
++        return false;
++    };
++    !first.as_encoded_bytes().eq_ignore_ascii_case(FOLDER.as_bytes())
++        && parts.all(|p| matches!(p, std::path::Component::Normal(_)))
++}
++
++fn valid_id(id: &str) -> bool {
++    id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
++}
++
++fn original_parent(root: &fs::File, path: &Path) -> Result<fs::File, String> {
++    if !valid_relative(path) {
++        return Err("Invalid original music path".into());
++    }
++    let mut dir = root.try_clone().map_err(err)?;
++    let parent = path.parent().ok_or("Invalid original music path")?;
++    for part in parent.components() {
++        dir = child_dir(&dir, part.as_os_str())?;
++    }
++    Ok(dir)
++}
++
++fn revision(meta: &fs::Metadata, size: u64, mtime: i64) -> bool {
++    meta.is_file() && meta.len() == size
++        && meta.modified().ok()
++            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
++            .is_some_and(|t| t.as_nanos().min(i64::MAX as u128) as i64 == mtime)
++}
++
++fn read_entry(dir: &fs::File, id: &str, source: &Source) -> Result<TrashEntry, String> {
++    let file = source_file(dir, std::ffi::OsStr::new(RECORD))?;
++    if file.metadata().map_err(err)?.len() > MAX_RECORD {
++        return Err("Trash record is too large".into());
++    }
++    let mut bytes = Vec::new();
++    file.take(MAX_RECORD + 1).read_to_end(&mut bytes).map_err(err)?;
++    if bytes.len() as u64 > MAX_RECORD {
++        return Err("Trash record is too large".into());
++    }
++    let entry: TrashEntry = serde_json::from_slice(&bytes).map_err(err)?;
++    if entry.id != id || entry.source_id != source.id || !valid_relative(&entry.relative) {
++        return Err("Trash record does not belong to this storage".into());
++    }
++    let payload = source_file(dir, std::ffi::OsStr::new(PAYLOAD))?;
++    if !revision(&payload.metadata().map_err(err)?, entry.size, entry.mtime) {
++        return Err("Trash file has changed".into());
++    }
++    Ok(entry)
++}
++
++// Remove only the two files/directories we own. Never recursively remove a
++// directory or follow symlinks. A leftover record with no payload is harmless.
++fn cleanup(trash: &fs::File, dir: &fs::File, id: &str) {
++    let _ = unlinkat(dir, RECORD, AtFlags::empty());
++    let _ = dir.sync_all();
++    let _ = unlinkat(trash, id, AtFlags::REMOVEDIR);
++    let _ = trash.sync_all();
++}
++
++fn move_pinned(track: &Track, pinned: &PinnedTrack) -> Result<TrashEntry, String> {
++    if !track.online || track.is_radio() || track.book || track.is_video()
++        || pinned.source.id != track.source_id || pinned.logical_path != track.path
++        || !pinned.matches_revision(track.size, track.mtime) || !pinned.is_current()
++    {
++        return Err("Song or storage changed; refresh the library first".into());
++    }
++    let source = &pinned.source;
++    let relative = track.path.strip_prefix(&source.root).map_err(err)?.to_owned();
++    if !valid_relative(&relative) {
++        return Err("Song is outside the music storage".into());
++    }
++    let name = relative.file_name().ok_or("Invalid music file name")?;
++    let source_root = root(source)?;
++    if descriptor_mount(&source_root)? != descriptor_mount(&pinned._parent)? {
++        return Err("Song storage changed".into());
++    }
++    let trash = trash_dir(&source_root, true)?.ok_or("Trash folder unavailable")?;
++    let id = format!("{:016x}{:016x}", crate::random_u64(), crate::random_u64());
++    let entry = TrashEntry {
++        id: id.clone(),
++        source_id: source.id.clone(),
++        relative: relative.clone(),
++        title: track.title.clone(),
++        artist: track.artist.clone(),
++        size: track.size,
++        mtime: track.mtime,
++        deleted_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
++            .map_or(0, |t| t.as_secs()),
++    };
++    let bytes = serde_json::to_vec(&entry).map_err(err)?;
++    if bytes.len() as u64 > MAX_RECORD {
++        return Err("Song metadata is too large".into());
++    }
++    fs::create_dir(fd_path(&trash).join(&id)).map_err(err)?;
++    let dir = child_dir(&trash, std::ffi::OsStr::new(&id))?;
++    let prepared = (|| -> Result<(), String> {
++        let mut record = fs::OpenOptions::new().write(true).create_new(true)
++            .mode(0o600).open(fd_path(&dir).join(RECORD)).map_err(err)?;
++        record.write_all(&bytes).map_err(err)?;
++        record.sync_all().map_err(err)?;
++        dir.sync_all().map_err(err)?;
++        trash.sync_all().map_err(err)?;
++        if !pinned.is_current() {
++            return Err("Song or storage changed".into());
++        }
++        renameat_with(&pinned._parent, name, &dir, PAYLOAD, RenameFlags::NOREPLACE)
++            .map_err(|e| format!("Couldn't move song to Trash: {e}"))?;
++        Ok(())
++    })();
++    if let Err(e) = prepared {
++        cleanup(&trash, &dir, &id);
++        return Err(e);
++    }
++    // Check the object moved is the pinned one. A concurrent external change
++    // must never turn into a deletion of a different song.
++    let correct = source_file(&dir, std::ffi::OsStr::new(PAYLOAD)).ok()
++        .and_then(|f| f.metadata().ok())
++        .is_some_and(|m| m.dev() == pinned.revision.dev()
++            && m.ino() == pinned.revision.ino()
++            && revision(&m, entry.size, entry.mtime));
++    if !correct {
++        if renameat_with(&dir, PAYLOAD, &pinned._parent, name, RenameFlags::NOREPLACE).is_ok() {
++            let _ = pinned._parent.sync_all();
++            cleanup(&trash, &dir, &id);
++        }
++        return Err("Song changed during move; check the original folder and Trash".into());
++    }
++    dir.sync_all().and_then(|()| pinned._parent.sync_all())
++        .map_err(|e| format!("Song moved to Trash but sync failed: {e}"))?;
++    Ok(entry)
++}
++
++fn entry_dir(source: &Source, expected: &TrashEntry)
++    -> Result<(fs::File, fs::File, fs::File), String>
++{
++    if expected.source_id != source.id || !valid_id(&expected.id) {
++        return Err("Trash entry belongs to another storage".into());
++    }
++    let root = root(source)?;
++    let trash = trash_dir(&root, false)?.ok_or("Trash is unavailable")?;
++    let dir = child_dir(&trash, std::ffi::OsStr::new(&expected.id))?;
++    if &read_entry(&dir, &expected.id, source)? != expected {
++        return Err("Trash entry changed; reopen Trash".into());
++    }
++    Ok((root, trash, dir))
++}
++
++fn restore_from(source: &Source, entry: &TrashEntry) -> Result<(), String> {
++    let (root, trash, dir) = entry_dir(source, entry)?;
++    let parent = original_parent(&root, &entry.relative)?;
++    let name = entry.relative.file_name().ok_or("Invalid original file name")?;
++    // NOREPLACE is essential on both ext4 and exFAT: if the kernel cannot
++    // guarantee it, refuse rather than using an overwriting rename.
++    renameat_with(&dir, PAYLOAD, &parent, name, RenameFlags::NOREPLACE)
++        .map_err(|e| format!("Couldn't restore without overwriting: {e}"))?;
++    parent.sync_all().and_then(|()| dir.sync_all())
++        .map_err(|e| format!("Song restored but sync failed: {e}"))?;
++    cleanup(&trash, &dir, &entry.id);
++    Ok(())
++}
++
++fn purge_from(source: &Source, entry: &TrashEntry) -> Result<(), String> {
++    let (_, trash, dir) = entry_dir(source, entry)?;
++    unlinkat(&dir, PAYLOAD, AtFlags::empty()).map_err(err)?;
++    dir.sync_all().map_err(err)?;
++    cleanup(&trash, &dir, &entry.id);
++    Ok(())
++}
++
++fn list_source(source: &Source, out: &mut TrashListing) -> Result<(), String> {
++    let root = root(source)?;
++    let Some(trash) = trash_dir(&root, false)? else {
++        return Ok(());
++    };
++    for item in fs::read_dir(fd_path(&trash)).map_err(err)? {
++        let item = item.map_err(err)?;
++        let name = item.file_name();
++        let Some(id) = name.to_str().filter(|s| valid_id(s)) else { continue };
++        let dir = match child_dir(&trash, &name) {
++            Ok(dir) => dir,
++            Err(e) => {
++                out.warnings.push(format!("Trash entry {id}: {e}"));
++                continue;
++            }
++        };
++        // A power cut before moving the payload or after restoring it may
++        // leave only the record. Keep it out of the list; no audio is there.
++        if matches!(fs::symlink_metadata(fd_path(&dir).join(PAYLOAD)),
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound)
++        {
++            continue;
++        }
++        match read_entry(&dir, id, source) {
++            Ok(entry) => out.entries.push(entry),
++            Err(e) => out.warnings.push(format!("Trash entry {id}: {e}")),
++        }
++    }
++    Ok(())
++}
++
++struct WriteWindow(bool);
++impl Drop for WriteWindow {
++    fn drop(&mut self) {
++        if self.0 {
++            let _ = crate::client::sd_write_window(false);
++        }
++    }
++}
++
++fn with_source_write<T>(music: &Path, source_id: &str,
++    f: impl FnOnce(&Source) -> Result<T, String>) -> Result<T, String>
++{
++    let _guard = try_music_write_guard()?;
++    if usb_changes().1 {
++        return Err("Wait for USB transfers to finish".into());
++    }
++    let source = available_sources(music).into_iter()
++        .find(|s| s.online && s.id == source_id).ok_or("Storage unavailable")?;
++    let sd = matches!(&source.kind, MediaSource::SdCard(_));
++    if sd {
++        crate::client::sd_write_window(true)?;
++    }
++    let _window = WriteWindow(sd);
++    if usb_changes().1 || !available_sources(music).contains(&source) {
++        return Err("Storage changed or is in use by USB".into());
++    }
++    f(&source)
++}
++
++fn still_available(source: &Source, music: &Path) -> Result<(), String> {
++    if usb_changes().1 || !available_sources(music).contains(source) {
++        return Err("Storage changed or is in use by USB".into());
++    }
++    Ok(())
++}
++
++fn move_in_window(track: &Track, music: &Path, source: &Source) -> Result<TrashEntry, String> {
++    still_available(source, music)?;
++    let pinned = pin_track(track, music)?;
++    if &pinned.source != source {
++        return Err("Storage changed".into());
++    }
++    move_pinned(track, &pinned)
++}
++
++/// Move a verified, unchanged audio file into recoverable storage.
++pub fn move_to_trash(track: &Track, music: &Path) -> Result<TrashEntry, String> {
++    with_source_write(music, &track.source_id, |source| move_in_window(track, music, source))
++}
++
++/// Share one write window across adjacent tracks on the same source, while
++/// revalidating each individual file. Return the exact completed prefix on
++/// partial failure, never pretending that the whole operation was atomic.
++pub fn move_to_trash_batch(tracks: &[Track], music: &Path)
++    -> (Vec<reborn_core::TrashTrack>, Option<String>)
++{
++    let mut moved = Vec::new();
++    if tracks.len() > reborn_core::MAX_TRASH_BATCH {
++        return (moved, Some("Too many songs selected".into()));
++    }
++    for group in tracks.chunk_by(|a,b| a.source_id == b.source_id) {
++        let result = with_source_write(music, &group[0].source_id, |source| {
++            for track in group {
++                move_in_window(track, music, source)?;
++                moved.push(reborn_core::TrashTrack::from(track));
++            }
++            Ok(())
++        });
++        if let Err(e) = result { return (moved, Some(e)); }
++    }
++    (moved, None)
++}
++
++/// Read only the online storages' trash. Detached SD cards are never guessed.
++pub fn list_trash(music: &Path) -> TrashListing {
++    let mut out = TrashListing::default();
++    for source in available_sources(music).into_iter().filter(|s| s.online) {
++        if let Err(e) = list_source(&source, &mut out) {
++            out.warnings.push(format!("{}: {e}", source.id));
++        }
++    }
++    out.entries.sort_by(|a,b| b.deleted_at.cmp(&a.deleted_at).then_with(|| a.id.cmp(&b.id)));
++    out
++}
++
++pub fn restore_trash_entry(entry: &TrashEntry, music: &Path) -> Result<(), String> {
++    with_source_write(music, &entry.source_id, |source| restore_from(source, entry))
++}
++
++/// For an explicitly confirmed permanent deletion from Trash only.
++pub fn purge_trash_entry(entry: &TrashEntry, music: &Path) -> Result<(), String> {
++    with_source_write(music, &entry.source_id, |source| purge_from(source, entry))
++}
++
++/// The entries are the confirmed snapshot, never a new directory enumeration.
++/// Limit each write window to twenty files to keep the platform lease bounded.
++pub fn purge_trash_batch(entries: &[TrashEntry], music: &Path) -> (usize, Option<String>) {
++    let mut count = 0;
++    for group in entries.chunk_by(|a,b| a.source_id == b.source_id) {
++        for batch in group.chunks(reborn_core::MAX_TRASH_BATCH) {
++            let result = with_source_write(music, &batch[0].source_id, |source| {
++                for entry in batch {
++                    still_available(source, music)?;
++                    purge_from(source, entry)?;
++                    count += 1;
++                }
++                Ok(())
++            });
++            if let Err(e) = result { return (count, Some(e)); }
++        }
++    }
++    (count, None)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    fn fixture(label: &str) -> (PathBuf, Source, Track) {
++        let dir = std::env::temp_dir().join(format!("starpop-trash-{label}-{}", crate::random_u64()));
++        fs::create_dir_all(dir.join("Album")).unwrap();
++        let path = dir.join("Album/song.flac");
++        fs::write(&path, b"test audio bytes").unwrap();
++        let meta = fs::metadata(&path).unwrap();
++        let source = Source {
++            id: "internal".into(), kind: MediaSource::Internal,
++            root: dir.clone(), mount: "fixture".into(), mount_id: None, online: true,
++        };
++        let track = Track {
++            source_id: source.id.clone(), path, title: "Song".into(), online: true,
++            size: meta.len(),
++            mtime: meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as i64,
++            ..Default::default()
++        };
++        (dir, source, track)
++    }
++
++    #[test]
++    fn write_holder_refuses_concurrent_music_operations() {
++        let guard = try_music_write_guard().unwrap();
++        assert!(try_music_write_guard().is_err());
++        drop(guard);
++        assert!(try_music_write_guard().is_ok());
++    }
++
++    #[test]
++    fn move_preserves_inode_and_bytes_restore_never_overwrites() {
++        let (dir, source, track) = fixture("restore");
++        let pinned = pin_source_path(&track, &source).unwrap();
++        let entry = move_pinned(&track, &pinned).unwrap();
++        assert!(!track.path.exists());
++        let payload = dir.join(FOLDER).join(&entry.id).join(PAYLOAD);
++        assert_eq!(fs::metadata(&payload).unwrap().ino(), pinned.revision.ino());
++        assert_eq!(fs::read(&payload).unwrap(), b"test audio bytes");
++        let mut out = TrashListing::default();
++        list_source(&source, &mut out).unwrap();
++        assert_eq!(out.entries, vec![entry.clone()]);
++        fs::write(&track.path, b"new file").unwrap();
++        assert!(restore_from(&source, &entry).is_err());
++        assert_eq!(fs::read(&track.path).unwrap(), b"new file");
++        assert!(payload.exists());
++        fs::remove_file(&track.path).unwrap();
++        restore_from(&source, &entry).unwrap();
++        assert_eq!(fs::read(&track.path).unwrap(), b"test audio bytes");
++        assert!(!payload.exists());
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[test]
++    fn changed_song_and_symlink_are_refused() {
++        let (dir, source, track) = fixture("changed");
++        let pinned = pin_source_path(&track, &source).unwrap();
++        fs::write(&track.path, b"changed").unwrap();
++        assert!(move_pinned(&track, &pinned).is_err());
++        assert_eq!(fs::read(&track.path).unwrap(), b"changed");
++        fs::remove_file(&track.path).unwrap();
++        std::os::unix::fs::symlink("/etc/passwd", &track.path).unwrap();
++        assert!(pin_source_path(&track, &source).is_err());
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[test]
++    fn purge_checks_record_and_source_and_only_unlinks_payload() {
++        let (dir, source, track) = fixture("purge");
++        let pinned = pin_source_path(&track, &source).unwrap();
++        let entry = move_pinned(&track, &pinned).unwrap();
++        let mut stale = entry.clone();
++        stale.size += 1;
++        assert!(purge_from(&source, &stale).is_err());
++        let mut other = source.clone();
++        other.id = "different-card".into();
++        assert!(purge_from(&other, &entry).is_err());
++        let keep = dir.join("keep.flac");
++        fs::write(&keep, b"do not delete").unwrap();
++        purge_from(&source, &entry).unwrap();
++        assert_eq!(fs::read(&keep).unwrap(), b"do not delete");
++        let mut out = TrashListing::default();
++        list_source(&source, &mut out).unwrap();
++        assert!(out.entries.is_empty());
++        fs::remove_dir_all(dir).unwrap();
++    }
++}
