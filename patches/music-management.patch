@@ -230,62 +230,6 @@ diff --git a/crates/reborn-ui/src/views_playlists.rs b/crates/reborn-ui/src/view
              c.text_mid_right(
                  WIDTH - 40.,
                  y + 26.,
-diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
---- a/crates/reborn-ui/src/tests.rs
-+++ b/crates/reborn-ui/src/tests.rs
-@@ -5342,6 +5342,52 @@
- }
- 
- #[test]
-+fn starpop_playlist_selection_reuses_native_controls_and_checks_generation() {
-+    use reborn_core::{playlist::PlaylistEdit, PlaylistRequest};
-+    let (mut ui, mut m) = playlists_app();
-+    select_key(&mut ui, &mut m, "playlist:2");
-+    let path = PathBuf::from(&m.navigation.filter);
-+    let expected = ui.playlists.get(&path).unwrap().entries.clone();
-+    m.navigation.focus = 3;
-+    assert_eq!(menu_select(&mut ui, &mut m, "ple_select"), Effect::None);
-+    assert_eq!(ui.selection_mark(&m, "pl_entry:1"), Some(true));
-+    ui.model_action(&mut m, Action::WheelClockwise(1));
-+    ui.model_action(&mut m, Action::Select);
-+    assert_eq!(ui.list_title(&m), "2 Selected");
-+    // The missing entry is chosen by position; queueing skips missing files.
-+    assert_eq!(menu_select(&mut ui, &mut m, "sel_queue"),
-+        Effect::AddToQueueCollection(vec![4]));
-+    m.navigation.focus = 3;
-+    menu_select(&mut ui, &mut m, "ple_select");
-+    ui.model_action(&mut m, Action::WheelClockwise(1));
-+    ui.model_action(&mut m, Action::Select);
-+    assert_eq!(menu_select(&mut ui, &mut m, "sel_playlist_top"),
-+        Effect::Playlist(Box::new(PlaylistRequest::Edit {
-+            path: path.clone(),
-+            edit: PlaylistEdit::Reorder { expected: expected.clone(), order: vec![1,2,0,3] },
-+            create: false,
-+        })));
-+    m.navigation.focus = 3;
-+    menu_select(&mut ui, &mut m, "ple_select");
-+    menu_select(&mut ui, &mut m, "sel_playlist_all");
-+    assert_eq!(ui.list_title(&m), "4 Selected");
-+    menu_select(&mut ui, &mut m, "sel_playlist_none");
-+    assert_eq!(ui.list_title(&m), "0 Selected");
-+    m.navigation.focus = 4;
-+    ui.model_action(&mut m, Action::Select);
-+    assert_eq!(menu_select(&mut ui, &mut m, "sel_playlist_remove"), Effect::None);
-+    assert_eq!(m.navigation.modal, Some(Modal::Confirm(reborn_core::ConfirmAction::RemovePlaylistSelection)));
-+    // Replacing the playlist invalidates positions while confirmation is open.
-+    let mut changed = ui.playlists.get(&path).unwrap().clone();
-+    changed.entries.reverse();
-+    ui.playlists.replace(changed);
-+    let rows = ui.modal_rows_public(&m, &m.library.tracks);
-+    m.navigation.modal_focus = rows.iter().position(|r| r.key == "confirm").unwrap();
-+    assert_eq!(ui.model_action(&mut m, Action::Select), Effect::None);
-+    assert!(ui.selection.is_none());
-+}
-+
-+#[test]
- fn add_to_playlist_from_a_song_new_playlist_and_the_favorites_heart() {
-     use reborn_core::{playlist::PlaylistEdit, PlaylistRequest};
-     let (mut ui, mut m) = playlists_app();
 diff --git a/crates/reborn-core/src/playlist.rs b/crates/reborn-core/src/playlist.rs
 --- a/crates/reborn-core/src/playlist.rs
 +++ b/crates/reborn-core/src/playlist.rs
@@ -753,7 +697,7 @@ diff --git a/crates/reborn-platform/src/playlists.rs b/crates/reborn-platform/sr
  use std::path::{Path, PathBuf};
  
  /// A playlist file larger than this is not read.
-@@ -302,6 +302,114 @@
+@@ -302,6 +302,140 @@
          .map_err(|e| format!("Couldn't save the playlist: {e}"))
  }
  
@@ -764,6 +708,11 @@ diff --git a/crates/reborn-platform/src/playlists.rs b/crates/reborn-platform/sr
 +fn undo_path(path: &Path) -> Result<PathBuf, String> {
 +    let name = path.file_name().and_then(|n| n.to_str()).ok_or("Invalid playlist name")?;
 +    Ok(path.with_file_name(format!(".{name}.starpop-undo")))
++}
++
++fn pending_undo_path(path: &Path) -> Result<PathBuf, String> {
++    let name = path.file_name().and_then(|n| n.to_str()).ok_or("Invalid playlist name")?;
++    Ok(path.with_file_name(format!(".{name}.starpop-pending")))
 +}
 +
 +fn bounded_regular(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
@@ -807,8 +756,31 @@ diff --git a/crates/reborn-platform/src/playlists.rs b/crates/reborn-platform/sr
 +    result.map_err(|e| format!("Couldn't save playlist backup: {e}"))
 +}
 +
-+/// Save old and intended new bytes before the existing atomic playlist write.
-+/// Undo refuses even a one-byte change made externally.
++fn matching_record(path: &Path, raw: &[u8]) -> Result<Vec<u8>, String> {
++    let record = bounded_regular(path, MAX_UNDO_BYTES)?;
++    if record.len() < 16 || &record[..8] != UNDO_MAGIC {
++        return Err("Invalid playlist backup.".into());
++    }
++    let len = u64::from_le_bytes(record[8..16].try_into().unwrap());
++    if len > MAX_BYTES || len as usize > record.len() - 16 {
++        return Err("Invalid playlist backup.".into());
++    }
++    let (expected, previous) = record[16..].split_at(len as usize);
++    if previous.len() as u64 > MAX_BYTES || expected != raw || previous == expected {
++        return Err("Playlist changed since the last edit; undo refused.".into());
++    }
++    Ok(previous.to_vec())
++}
++
++fn promote_record(pending: &Path, backup: &Path) -> Result<(), String> {
++    std::fs::rename(pending, backup).map_err(|e| e.to_string())?;
++    std::fs::File::open(backup.parent().ok_or("Missing backup folder")?)
++        .and_then(|dir| dir.sync_all()).map_err(|e| e.to_string())
++}
++
++/// Stage old and intended new bytes before the atomic playlist write.
++/// An interrupted edit leaves either the prior valid backup or a matching
++/// staged record; a failed write cannot replace the last valid backup.
 +pub fn apply_with_undo(playlist: &mut Playlist, edit: &PlaylistEdit) -> Result<(), String> {
 +    if playlist.read_only {
 +        return Err("This playlist is too large to change on the player.".into());
@@ -824,24 +796,19 @@ diff --git a/crates/reborn-platform/src/playlists.rs b/crates/reborn-platform/sr
 +        return Err("The playlist changed. Open it again and retry.".into());
 +    }
 +    let backup = undo_path(&path)?;
++    let pending = pending_undo_path(&path)?;
++    // Promote a matching staged transaction left by an interrupted save.
++    // A stale prepared record cannot replace the last successful backup.
++    if matching_record(&pending, &raw).is_ok() {
++        promote_record(&pending, &backup)?;
++    }
 +    if *edit == PlaylistEdit::Undo {
-+        let record = bounded_regular(&backup, MAX_UNDO_BYTES)
-+            .map_err(|_| "No readable backup for this playlist".to_owned())?;
-+        if record.len() < 16 || &record[..8] != UNDO_MAGIC {
-+            return Err("Invalid playlist backup.".into());
-+        }
-+        let len = u64::from_le_bytes(record[8..16].try_into().unwrap());
-+        if len > MAX_BYTES || len as usize > record.len() - 16 {
-+            return Err("Invalid playlist backup.".into());
-+        }
-+        let (expected, previous) = record[16..].split_at(len as usize);
-+        if previous.len() as u64 > MAX_BYTES || expected != raw.as_slice() || previous == expected {
-+            return Err("Playlist changed since the last edit; undo refused.".into());
-+        }
++        let previous = matching_record(&backup, &raw)
++            .map_err(|_| "No matching backup; playlist may have changed since the last edit.".to_owned())?;
 +        if bounded_regular(&path, MAX_BYTES)? != raw {
 +            return Err("The playlist changed. Open it again and retry.".into());
 +        }
-+        reborn_core::atomic_write(&path, previous).map_err(|e| e.to_string())?;
++        reborn_core::atomic_write(&path, &previous).map_err(|e| e.to_string())?;
 +        *playlist = read(&path)?;
 +        return Ok(());
 +    }
@@ -854,11 +821,14 @@ diff --git a/crates/reborn-platform/src/playlists.rs b/crates/reborn-platform/sr
 +    if after.len() as u64 > MAX_BYTES {
 +        return Err("The edited playlist would exceed 8 MB.".into());
 +    }
-+    write_record(&backup, &raw, &after)?;
++    write_record(&pending, &raw, &after)?;
 +    if bounded_regular(&path, MAX_BYTES)? != raw {
 +        return Err("The playlist changed. Open it again and retry.".into());
 +    }
 +    let (stamp, encoding) = write(&changed)?;
++    // If promotion fails, the durable pending record still matches the
++    // committed playlist and is recovered on the next edit or undo.
++    let _ = promote_record(&pending, &backup);
 +    changed.stamp = stamp;
 +    changed.encoding = encoding;
 +    *playlist = changed;
@@ -868,7 +838,7 @@ diff --git a/crates/reborn-platform/src/playlists.rs b/crates/reborn-platform/sr
  /// Characters a file name on the SD card (exFAT) or a computer cannot hold.
  pub fn file_name_for(name: &str) -> Option<String> {
      let cleaned: String = name
-@@ -553,6 +661,54 @@
+@@ -553,6 +687,81 @@
              .collect();
          found.sort();
          assert_eq!(found, ["Music/Album/album.M3U", "Playlists/Mix.m3u8"]);
@@ -910,6 +880,33 @@ diff --git a/crates/reborn-platform/src/playlists.rs b/crates/reborn-platform/sr
 +    }
 +
 +    #[test]
++    fn interrupted_and_failed_edits_keep_the_correct_undo_record() {
++        let dir = std::env::temp_dir().join(format!("starpop-pending-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let path = dir.join("Test.m3u");
++        let old = b"#EXTM3U\na.flac\nb.flac\n";
++        let edited = b"#EXTM3U\nb.flac\n";
++        let proposed = b"#EXTM3U\n";
++        let backup = undo_path(&path).unwrap();
++        let pending = pending_undo_path(&path).unwrap();
++        std::fs::write(&path, edited).unwrap();
++        write_record(&backup, old, edited).unwrap();
++        // A write failed before replacing the playlist.
++        write_record(&pending, edited, proposed).unwrap();
++        let mut p = read(&path).unwrap();
++        apply_with_undo(&mut p, &PlaylistEdit::Undo).unwrap();
++        assert_eq!(std::fs::read(&path).unwrap(), old);
++        // Power cut after replacing playlist but before promoting backup.
++        std::fs::write(&path, proposed).unwrap();
++        let mut p = read(&path).unwrap();
++        apply_with_undo(&mut p, &PlaylistEdit::Undo).unwrap();
++        assert_eq!(std::fs::read(&path).unwrap(), edited);
++        assert!(apply_with_undo(&mut p, &PlaylistEdit::Undo).is_err());
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[test]
 +    fn malformed_record_cannot_change_playlist() {
 +        let dir = std::env::temp_dir().join(format!("starpop-bad-undo-{}", std::process::id()));
 +        let _ = std::fs::remove_dir_all(&dir);
@@ -941,3 +938,140 @@ diff --git a/app/reborn/src/playlists.rs b/app/reborn/src/playlists.rs
              Ok(Reply::Saved { playlist, created })
          })()
          .unwrap_or_else(Reply::Failed),
+@@ -392,6 +396,32 @@
+         let mut names: Vec<_> = found.iter().map(|p| p.name.clone()).collect();
+         names.sort();
+         assert_eq!(names, ["Favorites", "Road Trip"]);
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[test]
++    fn worker_undo_restores_the_actual_playlist_file() {
++        let dir = std::env::temp_dir().join(format!("starpop-pl-worker-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let path = dir.join("Test.m3u");
++        let original = b"#EXTM3U\r\n#note\r\na.flac\r\nb.flac\r\n";
++        std::fs::write(&path, original).unwrap();
++        let p = files::read(&path).unwrap();
++        assert!(matches!(run(Job::Edit {
++            path: path.clone(),
++            edit: PlaylistEdit::Reorder {
++                expected: p.entries,
++                order: vec![1,0],
++            },
++            create: false,
++        }), Reply::Saved { .. }));
++        assert!(matches!(run(Job::Edit {
++            path: path.clone(),
++            edit: PlaylistEdit::Undo,
++            create: false,
++        }), Reply::Saved { .. }));
++        assert_eq!(std::fs::read(&path).unwrap(), original);
+         std::fs::remove_dir_all(dir).unwrap();
+     }
+ 
+diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
+--- a/crates/reborn-ui/src/tests.rs
++++ b/crates/reborn-ui/src/tests.rs
+@@ -5342,6 +5342,52 @@
+ }
+ 
+ #[test]
++fn starpop_playlist_selection_reuses_native_controls_and_checks_generation() {
++    use reborn_core::{playlist::PlaylistEdit, PlaylistRequest};
++    let (mut ui, mut m) = playlists_app();
++    select_key(&mut ui, &mut m, "playlist:2");
++    let path = PathBuf::from(&m.navigation.filter);
++    let expected = ui.playlists.get(&path).unwrap().entries.clone();
++    m.navigation.focus = 3;
++    assert_eq!(menu_select(&mut ui, &mut m, "ple_select"), Effect::None);
++    assert_eq!(ui.selection_mark(&m, "pl_entry:1"), Some(true));
++    ui.model_action(&mut m, Action::WheelClockwise(1));
++    ui.model_action(&mut m, Action::Select);
++    assert_eq!(ui.list_title(&m), "2 Selected");
++    // The missing entry is chosen by position; queueing skips missing files.
++    assert_eq!(menu_select(&mut ui, &mut m, "sel_queue"),
++        Effect::AddToQueueCollection(vec![4]));
++    m.navigation.focus = 3;
++    menu_select(&mut ui, &mut m, "ple_select");
++    ui.model_action(&mut m, Action::WheelClockwise(1));
++    ui.model_action(&mut m, Action::Select);
++    assert_eq!(menu_select(&mut ui, &mut m, "sel_playlist_top"),
++        Effect::Playlist(Box::new(PlaylistRequest::Edit {
++            path: path.clone(),
++            edit: PlaylistEdit::Reorder { expected: expected.clone(), order: vec![1,2,0,3] },
++            create: false,
++        })));
++    m.navigation.focus = 3;
++    menu_select(&mut ui, &mut m, "ple_select");
++    menu_select(&mut ui, &mut m, "sel_playlist_all");
++    assert_eq!(ui.list_title(&m), "4 Selected");
++    menu_select(&mut ui, &mut m, "sel_playlist_none");
++    assert_eq!(ui.list_title(&m), "0 Selected");
++    m.navigation.focus = 4;
++    ui.model_action(&mut m, Action::Select);
++    assert_eq!(menu_select(&mut ui, &mut m, "sel_playlist_remove"), Effect::None);
++    assert_eq!(m.navigation.modal, Some(Modal::Confirm(reborn_core::ConfirmAction::RemovePlaylistSelection)));
++    // Replacing the playlist invalidates positions while confirmation is open.
++    let mut changed = ui.playlists.get(&path).unwrap().clone();
++    changed.entries.reverse();
++    ui.playlists.replace(changed);
++    let rows = ui.modal_rows_public(&m, &m.library.tracks);
++    m.navigation.modal_focus = rows.iter().position(|r| r.key == "confirm").unwrap();
++    assert_eq!(ui.model_action(&mut m, Action::Select), Effect::None);
++    assert!(ui.selection.is_none());
++}
++
++#[test]
+ fn add_to_playlist_from_a_song_new_playlist_and_the_favorites_heart() {
+     use reborn_core::{playlist::PlaylistEdit, PlaylistRequest};
+     let (mut ui, mut m) = playlists_app();
+@@ -7807,6 +7853,47 @@
+     })
+     .unwrap();
+     assert_eq!(old.shuffle_mode(), ShuffleMode::Songs);
++}
++
++#[test]
++fn starpop_duplicate_shuffle_and_undo_actions_use_playlist_worker() {
++    use reborn_core::{playlist::PlaylistEdit, PlaylistRequest};
++    let (mut ui, mut m) = playlists_app();
++    select_key(&mut ui, &mut m, "playlist:2");
++    let path = PathBuf::from(&m.navigation.filter);
++    let mut p = ui.playlists.get(&path).unwrap().clone();
++    p.entries.push(p.entries[0].clone());
++    let expected = p.entries.clone();
++    ui.playlists.replace(p);
++    m.navigation.focus = 0;
++    assert_eq!(menu_select(&mut ui, &mut m, "pl_dedup"), Effect::None);
++    let rows = ui.modal_rows_public(&m, &m.library.tracks);
++    m.navigation.modal_focus = rows.iter().position(|r| r.key == "confirm").unwrap();
++    assert_eq!(ui.model_action(&mut m, Action::Select),
++        Effect::Playlist(Box::new(PlaylistRequest::Edit {
++            path: path.clone(),
++            edit: PlaylistEdit::RemoveEntries { expected: expected.clone(), positions: vec![4] },
++            create: false,
++        })));
++    m.navigation.focus = 0;
++    let effect = menu_select(&mut ui, &mut m, "pl_shuffle_order");
++    match effect {
++        Effect::Playlist(request) => {
++            let PlaylistRequest::Edit { edit: PlaylistEdit::Reorder { expected: snapshot, mut order }, .. } = *request else {
++                panic!("wrong shuffle request");
++            };
++            assert_eq!(snapshot, expected);
++            order.sort_unstable();
++            assert_eq!(order, vec![0,1,2,3,4]);
++        }
++        Effect::None => {} // A random permutation can equal the original.
++        _ => panic!("wrong effect"),
++    }
++    m.navigation.focus = 0;
++    assert_eq!(menu_select(&mut ui, &mut m, "pl_undo"),
++        Effect::Playlist(Box::new(PlaylistRequest::Edit {
++            path, edit: PlaylistEdit::Undo, create: false,
++        })));
+ }
+ 
+ #[test]
