@@ -1953,7 +1953,7 @@ diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
 +    ui.playlists.replace(p);
 +    m.navigation.modal_focus = 0;
 +    assert_eq!(ui.model_action(&mut m, Action::Select), Effect::None);
-+    assert!(ui.notice.as_ref().is_some());
++    assert!(ui.notice.contains("search again"));
 +}
 +
 +#[test]
