@@ -1,7 +1,7 @@
 diff --git a/crates/reborn-core/src/playlist.rs b/crates/reborn-core/src/playlist.rs
 --- a/crates/reborn-core/src/playlist.rs
 +++ b/crates/reborn-core/src/playlist.rs
-@@ -58,6 +58,12 @@
+@@ -58,6 +58,17 @@
          to: usize,
          location: String,
      },
@@ -11,10 +11,15 @@ diff --git a/crates/reborn-core/src/playlist.rs b/crates/reborn-core/src/playlis
 +        expected: Vec<PlaylistEntry>,
 +        order: Vec<usize>,
 +    },
++    /// Remove specific positions from exactly the playlist the user saw.
++    RemoveEntries {
++        expected: Vec<PlaylistEntry>,
++        positions: Vec<usize>,
++    },
      /// Every entry whose location is one of these (Favorites' heart).
      RemoveLocations(Vec<String>),
      /// Every entry: the playlist stays, empty (Y2Linux #103).
-@@ -94,6 +100,25 @@
+@@ -94,6 +105,44 @@
                  let entry = self.entries.remove(*from);
                  self.entries.insert((*to).min(self.entries.len()), entry);
              }
@@ -37,10 +42,29 @@ diff --git a/crates/reborn-core/src/playlist.rs b/crates/reborn-core/src/playlis
 +                }
 +                self.entries = order.iter().map(|&i| self.entries[i].clone()).collect();
 +            }
++            PlaylistEdit::RemoveEntries { expected, positions } => {
++                if self.entries.as_slice() != expected.as_slice() {
++                    return Err("The playlist changed. Open it again and retry.".into());
++                }
++                let mut removed = vec![false; self.entries.len()];
++                for &i in positions {
++                    let slot = removed.get_mut(i).ok_or("Invalid playlist position.")?;
++                    if *slot {
++                        return Err("Invalid playlist position.".into());
++                    }
++                    *slot = true;
++                }
++                let mut i = 0;
++                self.entries.retain(|_| {
++                    let keep = !removed[i];
++                    i += 1;
++                    keep
++                });
++            }
              PlaylistEdit::RemoveLocations(locations) => {
                  self.entries.retain(|e| !locations.contains(&e.location));
              }
-@@ -105,3 +130,92 @@
+@@ -105,3 +154,119 @@
  
  /// A playlist holds at most this many entries.
  pub const MAX_ENTRIES: usize = 20_000;
@@ -117,6 +141,33 @@ diff --git a/crates/reborn-core/src/playlist.rs b/crates/reborn-core/src/playlis
 +    }
 +
 +    #[test]
++    fn bulk_remove_keeps_other_copies_and_rejects_stale_or_invalid_requests() {
++        let mut p = playlist();
++        let original = p.clone();
++        for positions in [vec![0, 0], vec![0, 3]] {
++            assert!(p.apply(&PlaylistEdit::RemoveEntries {
++                expected: original.entries.clone(),
++                positions,
++            }).is_err());
++            assert_eq!(p, original);
++        }
++        let mut stale = original.entries.clone();
++        stale.swap(0, 2);
++        assert!(p.apply(&PlaylistEdit::RemoveEntries {
++            expected: stale,
++            positions: vec![0],
++        }).is_err());
++        assert_eq!(p, original);
++        p.apply(&PlaylistEdit::RemoveEntries {
++            expected: original.entries.clone(),
++            positions: vec![0, 1],
++        }).unwrap();
++        assert_eq!(p.entries, vec![original.entries[2].clone()]);
++        assert_eq!(p.trailer, original.trailer);
++        assert_eq!(p.encoding, original.encoding);
++    }
++
++    #[test]
 +    fn large_playlist_retains_all_positions() {
 +        let mut p = Playlist {
 +            entries: (0..MAX_ENTRIES).map(|i| PlaylistEntry {
@@ -133,10 +184,30 @@ diff --git a/crates/reborn-core/src/playlist.rs b/crates/reborn-core/src/playlis
 +        assert!(p.entries.iter().eq(original.iter().rev()));
 +    }
 +}
+diff --git a/crates/reborn-core/src/lib.rs b/crates/reborn-core/src/lib.rs
+--- a/crates/reborn-core/src/lib.rs
++++ b/crates/reborn-core/src/lib.rs
+@@ -755,6 +755,7 @@
+     DeletePlaylist,
+     /// Take every song out of a playlist (Y2Linux #103).
+     ClearPlaylist,
++    RemovePlaylistSelection,
+     Platform(PlatformTask),
+     /// The one-time question after the update: send error reports or not.
+     ReportsQuestion,
 diff --git a/crates/reborn-ui/src/playlists_ui.rs b/crates/reborn-ui/src/playlists_ui.rs
 --- a/crates/reborn-ui/src/playlists_ui.rs
 +++ b/crates/reborn-ui/src/playlists_ui.rs
-@@ -519,7 +519,15 @@
+@@ -35,6 +35,8 @@
+     pub target: Option<PathBuf>,
+     /// Bumped whenever `lists` changes (the rows cache's key).
+     generation: u64,
++    // Selection positions belong only to this generation of the playlist list.
++    pub(crate) selection_generation: u64,
+ }
+ 
+ /// What a playlist holds in the library, worked out once per change of the
+@@ -519,7 +521,15 @@
          if let Some(p) = self.menu_playlist(m, key) {
              // As an album's: Play and Shuffle first (8.36).
              let mut rows = play_options::menu(play_options::Family::Playlist, true);
@@ -153,7 +224,7 @@ diff --git a/crates/reborn-ui/src/playlists_ui.rs b/crates/reborn-ui/src/playlis
              if !is_favorites(&p.path) && !p.read_only {
                  rows.push(Item::new("Rename", "pl_rename"));
              }
-@@ -551,6 +559,16 @@
+@@ -551,6 +561,16 @@
                  // Moving a song only means something in the file's order.
                  if sort == PlaylistSort::Playlist {
                      rows.push(Item::new("Move", "ple_move"));
@@ -170,7 +241,15 @@ diff --git a/crates/reborn-ui/src/playlists_ui.rs b/crates/reborn-ui/src/playlis
                  }
                  rows.push(Item::new("Remove from Playlist", "ple_remove"));
              }
-@@ -587,6 +605,22 @@
+@@ -559,6 +579,7 @@
+                 Item::new("Go to Album", "ple_album"),
+                 Item::new("Go to Artist", "ple_artist"),
+                 sort_row("ple_sort", sort),
++                Item::new("Select Songs…", "ple_select"),
+             ]);
+             return rows;
+         }
+@@ -587,6 +608,22 @@
                      p.path.clone(),
                      m.settings.playlist_sort(&p.path).next(),
                  ),
@@ -193,7 +272,15 @@ diff --git a/crates/reborn-ui/src/playlists_ui.rs b/crates/reborn-ui/src/playlis
                  "pl_rename" => {
                      Self::close_modal(m);
                      self.open_name_keyboard(Some(&p));
-@@ -657,6 +691,19 @@
+@@ -653,10 +690,27 @@
+                 }
+                 Effect::None
+             }
++            ("ple_select", _) => {
++                self.start_selection(m, source);
++                Effect::None
++            }
+             ("ple_move", _) => {
                  self.playlists.moving = Some((index, index));
                  Effect::None
              }
@@ -213,13 +300,15 @@ diff --git a/crates/reborn-ui/src/playlists_ui.rs b/crates/reborn-ui/src/playlis
              ("ple_remove", _) => Effect::Playlist(Box::new(PlaylistRequest::Edit {
                  path: p.path,
                  edit: PlaylistEdit::Remove {
-@@ -673,6 +720,22 @@
+@@ -671,6 +725,22 @@
+             }
+             _ => Effect::None,
          })
-     }
- 
++    }
++
 +    /// Send a permutation to the existing playlist worker, using the exact
 +    /// entries the user saw rather than changing a newer file by position.
-+    fn saved_order_effect(p: Playlist, order: Vec<usize>) -> Effect {
++    pub(crate) fn saved_order_effect(p: Playlist, order: Vec<usize>) -> Effect {
 +        if order.iter().copied().eq(0..p.entries.len()) {
 +            return Effect::None;
 +        }
@@ -231,8 +320,327 @@ diff --git a/crates/reborn-ui/src/playlists_ui.rs b/crates/reborn-ui/src/playlis
 +            },
 +            create: false,
 +        }))
+     }
+ 
+     /// While a song is being moved, the wheel (or Up/Down) carries it, Select
+diff --git a/crates/reborn-ui/src/up_next.rs b/crates/reborn-ui/src/up_next.rs
+--- a/crates/reborn-ui/src/up_next.rs
++++ b/crates/reborn-ui/src/up_next.rs
+@@ -350,7 +350,11 @@
+     pub(crate) fn selecting(&self, m: &AppModel) -> Option<&Selection> {
+         self.selection
+             .as_ref()
+-            .filter(|s| s.screen == m.screen && s.filter == m.navigation.filter)
++            .filter(|s| {
++                s.screen == m.screen && s.filter == m.navigation.filter
++                    && (s.screen != Screen::Playlist
++                        || self.playlists.selection_generation == self.playlists.generation())
++            })
+     }
+ 
+     /// A list's title, or how many songs are chosen.
+@@ -368,12 +372,14 @@
+     pub(crate) fn selects(screen: Screen) -> bool {
+         matches!(
+             screen,
+-            Screen::Tracks | Screen::Album | Screen::Search | Screen::Queue
++            Screen::Tracks | Screen::Album | Screen::Search | Screen::Queue | Screen::Playlist
+         )
+     }
+ 
+     fn selectable(m: &AppModel, key: &str) -> bool {
+         key.starts_with("track:")
++            || (m.screen == Screen::Playlist
++                && key.strip_prefix("pl_entry:").is_some_and(|i| i.parse::<usize>().is_ok()))
+             || Self::entry_of(m, key).is_some_and(|id| Some(id) != m.current_entry_id())
+     }
+ 
+@@ -384,6 +390,7 @@
+     }
+ 
+     pub(crate) fn start_selection(&mut self, m: &AppModel, key: &str) {
++        self.playlists.selection_generation = self.playlists.generation();
+         self.selection = Some(Selection {
+             screen: m.screen,
+             filter: m.navigation.filter.clone(),
+@@ -412,13 +419,67 @@
+                 Item::new("Add to Playlist…", "sel_playlist"),
+             ]
+         };
++        if m.screen == Screen::Playlist {
++            if let Some(p) = self.playlists.get(std::path::Path::new(&m.navigation.filter)) {
++                if !p.read_only {
++                    rows.push(Item::new("Remove from Playlist", "sel_playlist_remove"));
++                    if m.settings.playlist_sort(&p.path) == reborn_core::PlaylistSort::Playlist {
++                        rows.push(Item::new("Move Selected to Top", "sel_playlist_top"));
++                        rows.push(Item::new("Move Selected to Bottom", "sel_playlist_bottom"));
++                    }
++                }
++            }
++        }
+         for row in &mut rows {
+             row.enabled = chosen > 0;
+         }
++        if m.screen == Screen::Playlist {
++            if let Some(p) = self.playlists.get(std::path::Path::new(&m.navigation.filter)) {
++                let mut all = Item::new("Select All", "sel_playlist_all");
++                all.enabled = chosen < p.entries.len();
++                rows.push(all);
++                let mut none = Item::new("Deselect All", "sel_playlist_none");
++                none.enabled = chosen > 0;
++                rows.push(none);
++            }
++        }
+         rows.push(Item::new("Done", "sel_done"));
+         rows
+     }
+ 
++    /// Chosen playlist positions, independent of duplicate paths and sort order.
++    fn chosen_playlist_positions(&self, m: &AppModel) -> std::collections::HashSet<usize> {
++        if m.screen != Screen::Playlist {
++            return Default::default();
++        }
++        self.selecting(m).map(|s| s.keys.iter()
++            .filter_map(|key| key.strip_prefix("pl_entry:")?.parse().ok())
++            .collect()).unwrap_or_default()
 +    }
 +
-     /// While a song is being moved, the wheel (or Up/Down) carries it, Select
-     /// drops it and Back puts it back.
-     pub(crate) fn moving_action(
++    /// Confirmation uses the selected generation and the worker checks the
++    /// complete entry snapshot again before it saves the file.
++    pub(crate) fn confirm_playlist_removal(&mut self, m: &AppModel) -> Effect {
++        let chosen = self.chosen_playlist_positions(m);
++        self.selection = None;
++        let Some(p) = self.playlists.get(std::path::Path::new(&m.navigation.filter)) else {
++            return Effect::None;
++        };
++        if p.read_only || chosen.is_empty() || chosen.iter().any(|&i| i >= p.entries.len()) {
++            return Effect::None;
++        }
++        let mut positions: Vec<_> = chosen.into_iter().collect();
++        positions.sort_unstable();
++        Effect::Playlist(Box::new(reborn_core::PlaylistRequest::Edit {
++            path: p.path.clone(),
++            edit: reborn_core::playlist::PlaylistEdit::RemoveEntries {
++                expected: p.entries.clone(),
++                positions,
++            },
++            create: false,
++        }))
++    }
++
+     /// The chosen songs as library indices, in the list's order.
+     fn chosen_songs(&self, m: &AppModel, tracks: &[Track]) -> Vec<usize> {
+         let Some(selection) = self.selecting(m) else {
+@@ -432,6 +493,18 @@
+                 .filter_map(|i| self.library_index(tracks, &m.queue[i]))
+                 .collect();
+         }
++        if m.screen == Screen::Playlist {
++            let Some(p) = self.playlists.get(std::path::Path::new(&m.navigation.filter)) else {
++                return vec![];
++            };
++            let chosen = self.chosen_playlist_positions(m);
++            let facts = self.facts(tracks, p);
++            return self.shown_order(m, tracks, p).into_iter()
++                .filter(|i| chosen.contains(i))
++                .filter_map(|i| facts.resolved[i])
++                .filter(|&i| tracks.get(i).is_some_and(|t| t.online))
++                .collect();
++        }
+         let chosen: std::collections::HashSet<usize> = selection
+             .keys
+             .iter()
+@@ -461,6 +534,58 @@
+         menu_key: &str,
+     ) -> Effect {
+         Self::close_modal(m);
++        if m.screen == Screen::Playlist && self.selecting(m).is_some() {
++            match menu_key {
++                "sel_playlist_all" | "sel_playlist_none" => {
++                    if let Some(p) = self.playlists.get(std::path::Path::new(&m.navigation.filter)) {
++                        let keys = if menu_key == "sel_playlist_all" {
++                            (0..p.entries.len()).map(|i| format!("pl_entry:{i}")).collect()
++                        } else {
++                            vec![]
++                        };
++                        if let Some(selection) = self.selection.as_mut() {
++                            selection.keys = keys;
++                        }
++                    }
++                    return Effect::None;
++                }
++                "sel_playlist_remove" => {
++                    if self.playlists.get(std::path::Path::new(&m.navigation.filter))
++                        .is_some_and(|p| !p.read_only)
++                        && !self.chosen_playlist_positions(m).is_empty()
++                    {
++                        Self::open_modal(m, reborn_core::Modal::Confirm(
++                            reborn_core::ConfirmAction::RemovePlaylistSelection
++                        ));
++                    }
++                    return Effect::None;
++                }
++                "sel_playlist_top" | "sel_playlist_bottom" => {
++                    let chosen = self.chosen_playlist_positions(m);
++                    self.selection = None;
++                    let Some(p) = self.playlists.get(std::path::Path::new(&m.navigation.filter)) else {
++                        return Effect::None;
++                    };
++                    if p.read_only || chosen.is_empty()
++                        || m.settings.playlist_sort(&p.path) != reborn_core::PlaylistSort::Playlist
++                        || chosen.iter().any(|&i| i >= p.entries.len())
++                    {
++                        return Effect::None;
++                    }
++                    let (mut selected, mut other): (Vec<_>, Vec<_>) =
++                        (0..p.entries.len()).partition(|i| chosen.contains(i));
++                    let order = if menu_key == "sel_playlist_top" {
++                        selected.append(&mut other);
++                        selected
++                    } else {
++                        other.append(&mut selected);
++                        other
++                    };
++                    return Self::saved_order_effect(p.clone(), order);
++                }
++                _ => {}
++            }
++        }
+         let effect = match menu_key {
+             "sel_next" if m.screen == Screen::Queue => {
+                 Effect::QueueEntriesNext(self.chosen_entries(m))
+diff --git a/crates/reborn-ui/src/views_playlists.rs b/crates/reborn-ui/src/views_playlists.rs
+--- a/crates/reborn-ui/src/views_playlists.rs
++++ b/crates/reborn-ui/src/views_playlists.rs
+@@ -158,7 +158,12 @@
+ 
+ fn page(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interactive: bool) {
+     let accent = ui.accent();
+-    components::status_bar(c, ui, m, "Playlist", true);
++    let title = if ui.selecting(m).is_some() {
++        ui.list_title(m)
++    } else {
++        "Playlist".into()
++    };
++    components::status_bar(c, ui, m, &title, true);
+     let Some(p) = ui.playlists.get(Path::new(&m.navigation.filter)) else {
+         c.text_center(
+             240.,
+@@ -225,9 +230,14 @@
+         } else {
+             color::TEXT
+         };
+-        let tail = song.map_or(0., |(_, t)| {
+-            text::width(Face::R11, &components::time(t.duration_ms)) + 16.
+-        });
++        let mark = ui.selection_mark(m, &row.key);
++        let tail = if mark.is_some() {
++            34.
++        } else {
++            song.map_or(0., |(_, t)| {
++                text::width(Face::R11, &components::time(t.duration_ms)) + 16.
++            })
++        };
+         c.text_mid(72., y + 18., 340. - tail, &row.label, face, tint);
+         c.text_mid(
+             72.,
+@@ -237,7 +247,9 @@
+             Face::R11,
+             if lifted { accent } else { color::MUTED },
+         );
+-        if let Some((_, t)) = song {
++        if let Some(on) = mark {
++            components::select_mark(c, WIDTH - 50., y + 26., on, accent);
++        } else if let Some((_, t)) = song {
+             c.text_mid_right(
+                 WIDTH - 40.,
+                 y + 26.,
+diff --git a/crates/reborn-ui/src/lib.rs b/crates/reborn-ui/src/lib.rs
+--- a/crates/reborn-ui/src/lib.rs
++++ b/crates/reborn-ui/src/lib.rs
+@@ -801,6 +801,7 @@
+         ConfirmAction::ClearCache => "Clear",
+         ConfirmAction::DeletePlaylist => "Delete",
+         ConfirmAction::ClearPlaylist => "Clear",
++        ConfirmAction::RemovePlaylistSelection => "Remove",
+         ConfirmAction::PowerOff => "Power Off",
+         ConfirmAction::Reboot => "Restart",
+         ConfirmAction::Platform(PlatformTask::UpdateApply) => "Restart and Install",
+@@ -825,6 +826,10 @@
+         ConfirmAction::ClearPlaylist => (
+             "Clear This Playlist?",
+             "Every song is taken out of it. The playlist stays, and so do your songs.",
++        ),
++        ConfirmAction::RemovePlaylistSelection => (
++            "Remove Selected Songs?",
++            "Only the selected playlist entries are removed. Your music files stay.",
+         ),
+         ConfirmAction::ClearQueue => (
+             "Clear Upcoming Songs?",
+diff --git a/crates/reborn-ui/src/context_menus.rs b/crates/reborn-ui/src/context_menus.rs
+--- a/crates/reborn-ui/src/context_menus.rs
++++ b/crates/reborn-ui/src/context_menus.rs
+@@ -114,6 +114,7 @@
+                         }
+                         None => Effect::None,
+                     },
++                    ConfirmAction::RemovePlaylistSelection => self.confirm_playlist_removal(m),
+                     ConfirmAction::PowerOff => Effect::PowerOff,
+                     ConfirmAction::Reboot => Effect::Reboot,
+                     ConfirmAction::Platform(task) => Effect::Platform(task),
+diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
+--- a/crates/reborn-ui/src/tests.rs
++++ b/crates/reborn-ui/src/tests.rs
+@@ -5342,6 +5342,52 @@
+ }
+ 
+ #[test]
++fn starpop_playlist_selection_reuses_native_controls_and_checks_generation() {
++    use reborn_core::{playlist::PlaylistEdit, PlaylistRequest};
++    let (mut ui, mut m) = playlists_app();
++    select_key(&mut ui, &mut m, "playlist:2");
++    let path = PathBuf::from(&m.navigation.filter);
++    let expected = ui.playlists.get(&path).unwrap().entries.clone();
++    m.navigation.focus = 3;
++    assert_eq!(menu_select(&mut ui, &mut m, "ple_select"), Effect::None);
++    assert_eq!(ui.selection_mark(&m, "pl_entry:1"), Some(true));
++    ui.model_action(&mut m, Action::WheelClockwise(1));
++    ui.model_action(&mut m, Action::Select);
++    assert_eq!(ui.list_title(&m), "2 Selected");
++    // The missing entry is chosen by position; queueing skips missing files.
++    assert_eq!(menu_select(&mut ui, &mut m, "sel_queue"),
++        Effect::AddToQueueCollection(vec![4]));
++    m.navigation.focus = 3;
++    menu_select(&mut ui, &mut m, "ple_select");
++    ui.model_action(&mut m, Action::WheelClockwise(1));
++    ui.model_action(&mut m, Action::Select);
++    assert_eq!(menu_select(&mut ui, &mut m, "sel_playlist_top"),
++        Effect::Playlist(Box::new(PlaylistRequest::Edit {
++            path: path.clone(),
++            edit: PlaylistEdit::Reorder { expected: expected.clone(), order: vec![1,2,0,3] },
++            create: false,
++        })));
++    m.navigation.focus = 3;
++    menu_select(&mut ui, &mut m, "ple_select");
++    menu_select(&mut ui, &mut m, "sel_playlist_all");
++    assert_eq!(ui.list_title(&m), "4 Selected");
++    menu_select(&mut ui, &mut m, "sel_playlist_none");
++    assert_eq!(ui.list_title(&m), "0 Selected");
++    m.navigation.focus = 4;
++    ui.model_action(&mut m, Action::Select);
++    assert_eq!(menu_select(&mut ui, &mut m, "sel_playlist_remove"), Effect::None);
++    assert_eq!(m.navigation.modal, Some(Modal::Confirm(reborn_core::ConfirmAction::RemovePlaylistSelection)));
++    // Replacing the playlist invalidates positions while confirmation is open.
++    let mut changed = ui.playlists.get(&path).unwrap().clone();
++    changed.entries.reverse();
++    ui.playlists.replace(changed);
++    let rows = ui.modal_rows_public(&m, &m.library.tracks);
++    m.navigation.modal_focus = rows.iter().position(|r| r.key == "confirm").unwrap();
++    assert_eq!(ui.model_action(&mut m, Action::Select), Effect::None);
++    assert!(ui.selection.is_none());
++}
++
++#[test]
+ fn add_to_playlist_from_a_song_new_playlist_and_the_favorites_heart() {
+     use reborn_core::{playlist::PlaylistEdit, PlaylistRequest};
+     let (mut ui, mut m) = playlists_app();
