@@ -24,7 +24,7 @@ jobs:
       - name: Install graphics dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libdrm-dev libgbm-dev libegl1-mesa-dev libgles2-mesa-dev libdbus-1-dev libblkid-dev
+          sudo apt-get install -y build-essential pkg-config libdrm-dev libgbm-dev libegl1-mesa-dev libgles2-mesa-dev libdbus-1-dev libblkid-dev libasound2-dev libavformat-dev libavcodec-dev libavutil-dev libavfilter-dev libswresample-dev libswscale-dev
       - name: Fetch exact upstream and check patch
         env:
           BASELINE: ${{ matrix.baseline }}
@@ -42,3 +42,7 @@ jobs:
           printf '%s\n' '#[path = "../../../app/reborn/src/playlists.rs"] mod worker;' > crates/reborn-platform/tests/starpop_playlist_worker.rs
           cargo fmt --all
           cargo test --locked --offline -p reborn-core -p reborn-ui -p reborn-platform
+
+      - name: Check integrated application
+        working-directory: upstream
+        run: cargo check --locked --offline -p reborn --bin reborn
