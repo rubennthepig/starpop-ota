@@ -555,46 +555,6 @@ diff --git a/app/reborn/src/playlists.rs b/app/reborn/src/playlists.rs
          std::fs::remove_dir_all(dir).unwrap();
      }
  
-diff --git a/crates/reborn-ui/src/rows.rs b/crates/reborn-ui/src/rows.rs
---- a/crates/reborn-ui/src/rows.rs
-+++ b/crates/reborn-ui/src/rows.rs
-@@ -49,6 +49,7 @@
-             self.favorite_row(m, tracks, self.current_index(m, tracks)),
-             Item::new("Add to Playlist…", "add_playlist"),
-             Item::new("Lyrics", "lyrics"),
-+            Item::new("Song Info", "track_info"),
-             // Back to where the music came from (#25, #60): the Go to
-             // row of that place, Go to Album's for a playlist or folder.
-             match self.origin_label(m) {
-@@ -308,6 +309,11 @@
-     }
- 
-     pub(crate) fn context_rows(&self, m: &AppModel, tracks: &[Track]) -> Vec<Item> {
-+        if m.screen == Screen::TrackInfo
-+            && m.navigation.context_key.as_deref() == Some("starpop_memberships")
-+        {
-+            return self.song_memberships.clone();
-+        }
-         if m.screen == Screen::NowPlaying {
-             return self.playing_rows(m, tracks);
-         }
-@@ -354,6 +360,7 @@
-             if Self::selects(m.screen) {
-                 rows.push(Item::new("Select Songs…", "select_songs"));
-             }
-+            rows.push(Item::new("Song Info", "track_info"));
-             return rows;
-         }
-         // An album, artist, genre or folder row, the search's Play All.
-@@ -602,6 +609,8 @@
-                 let key = m.navigation.context_key.as_deref();
-                 let named = match m.screen {
-                     Screen::NowPlaying => Some("Now Playing".to_owned()),
-+                    Screen::TrackInfo if key == Some("starpop_memberships") =>
-+                        Some("In Playlists".to_owned()),
-                     Screen::Bluetooth => self.device(key).map(|d| d.name.clone()),
-                     Screen::Wifi => key.and_then(|k| k.strip_prefix("saved:")).and_then(|id| {
-                         self.wifi
 diff --git a/crates/reborn-ui/src/skin/tests.rs b/crates/reborn-ui/src/skin/tests.rs
 --- a/crates/reborn-ui/src/skin/tests.rs
 +++ b/crates/reborn-ui/src/skin/tests.rs
@@ -1881,10 +1841,347 @@ diff --git a/crates/reborn-ui/src/up_next.rs b/crates/reborn-ui/src/up_next.rs
          }
          if m.screen != Screen::Queue {
              self.queue_moving.set(None);
+diff --git a/crates/reborn-ui/src/playlists_ui.rs b/crates/reborn-ui/src/playlists_ui.rs
+--- a/crates/reborn-ui/src/playlists_ui.rs
++++ b/crates/reborn-ui/src/playlists_ui.rs
+@@ -35,6 +35,14 @@
+     pub target: Option<PathBuf>,
+     /// Bumped whenever `lists` changes (the rows cache's key).
+     generation: u64,
++    // Selection positions belong only to this generation of the playlist list.
++    pub(crate) selection_generation: u64,
++    pub(crate) duplicate_edit: Option<(PathBuf, PlaylistEdit)>,
++    pub(crate) search_target: Option<PathBuf>,
++    pub(crate) search_generation: u64,
++    pub(crate) search_library_stamp: (usize, usize),
++    pub(crate) search_results: Vec<Item>,
++    pub(crate) search_query: String,
+ }
+ 
+ /// What a playlist holds in the library, worked out once per change of the
+@@ -519,10 +527,26 @@
+         if let Some(p) = self.menu_playlist(m, key) {
+             // As an album's: Play and Shuffle first (8.36).
+             let mut rows = play_options::menu(play_options::Family::Playlist, true);
+-            rows.push(sort_row("pl_sort", m.settings.playlist_sort(&p.path)));
++            let sort = m.settings.playlist_sort(&p.path);
++            rows.push(sort_row("pl_sort", sort));
++            if !p.read_only && p.entries.len() > 1 {
++                if sort == PlaylistSort::Playlist {
++                    rows.push(Item::new("Reverse Playlist Order", "pl_reverse"));
++                    rows.push(Item::new("Shuffle Playlist Order", "pl_shuffle_order"));
++                } else {
++                    rows.push(Item::new("Save Current Sort Order", "pl_save_order"));
++                }
++            }
++            if !p.read_only {
++                if p.entries.len() > 1 {
++                    rows.push(Item::new("Remove Exact Duplicates", "pl_dedup"));
++                }
++                rows.push(Item::new("Undo Last Edit", "pl_undo"));
++            }
+             if !is_favorites(&p.path) && !p.read_only {
+                 rows.push(Item::new("Rename", "pl_rename"));
+             }
++            rows.push(Item::new("Search Playlist…", "pl_search"));
+             rows.push(Item::new("Duplicate", "pl_duplicate"));
+             // Empty it, Favorites too, behind a question (Y2Linux #103).
+             if !p.read_only && !p.entries.is_empty() {
+@@ -551,6 +575,16 @@
+                 // Moving a song only means something in the file's order.
+                 if sort == PlaylistSort::Playlist {
+                     rows.push(Item::new("Move", "ple_move"));
++                    if let Some((p, i)) = playlist.zip(
++                        key.strip_prefix("pl_entry:").and_then(|i| i.parse::<usize>().ok())
++                    ) {
++                        if i > 0 && i < p.entries.len() {
++                            rows.push(Item::new("Move to Top", "ple_top"));
++                        }
++                        if i < p.entries.len().saturating_sub(1) {
++                            rows.push(Item::new("Move to Bottom", "ple_bottom"));
++                        }
++                    }
+                 }
+                 rows.push(Item::new("Remove from Playlist", "ple_remove"));
+             }
+@@ -559,6 +593,9 @@
+                 Item::new("Go to Album", "ple_album"),
+                 Item::new("Go to Artist", "ple_artist"),
+                 sort_row("ple_sort", sort),
++                Item::new("Select Songs…", "ple_select"),
++                Item::new("Song Info", "ple_info"),
++                Item::new("Search Playlist…", "pl_search"),
+             ]);
+             return rows;
+         }
+@@ -587,6 +624,56 @@
+                     p.path.clone(),
+                     m.settings.playlist_sort(&p.path).next(),
+                 ),
++                "pl_reverse" | "pl_save_order" | "pl_shuffle_order" => {
++                    Self::close_modal(m);
++                    let sort = m.settings.playlist_sort(&p.path);
++                    if p.read_only || p.entries.len() < 2
++                        || (menu != "pl_save_order" && sort != PlaylistSort::Playlist)
++                        || (menu == "pl_save_order" && sort == PlaylistSort::Playlist)
++                    {
++                        return Some(Effect::None);
++                    }
++                    let order = if menu == "pl_reverse" {
++                        (0..p.entries.len()).rev().collect()
++                    } else if menu == "pl_shuffle_order" {
++                        let mut order: Vec<usize> = (0..p.entries.len()).collect();
++                        let seed = std::time::SystemTime::now()
++                            .duration_since(std::time::UNIX_EPOCH)
++                            .map_or(0, |d| d.as_nanos() as u64);
++                        reborn_core::queue::shuffle_from(&mut order, 0, seed);
++                        order
++                    } else {
++                        self.shown_order(m, tracks, &p)
++                    };
++                    Self::saved_order_effect(p, order)
++                }
++                "pl_search" => {
++                    Self::close_modal(m);
++                    self.open_playlist_search(p.path);
++                    Effect::None
++                }
++                "pl_dedup" => {
++                    Self::close_modal(m);
++                    if p.read_only { return Some(Effect::None); }
++                    let positions = p.duplicate_positions();
++                    if positions.is_empty() {
++                        self.flash("No exact duplicates");
++                        return Some(Effect::None);
++                    }
++                    self.playlists.duplicate_edit = Some((p.path, PlaylistEdit::RemoveEntries {
++                        expected: p.entries,
++                        positions,
++                    }));
++                    Self::open_modal(m, Modal::Confirm(ConfirmAction::RemovePlaylistDuplicates));
++                    Effect::None
++                }
++                "pl_undo" => {
++                    Self::close_modal(m);
++                    if p.read_only { return Some(Effect::None); }
++                    Effect::Playlist(Box::new(PlaylistRequest::Edit {
++                        path: p.path, edit: PlaylistEdit::Undo, create: false,
++                    }))
++                }
+                 "pl_rename" => {
+                     Self::close_modal(m);
+                     self.open_name_keyboard(Some(&p));
+@@ -653,10 +740,37 @@
+                 }
+                 Effect::None
+             }
++            ("pl_search", _) => {
++                self.open_playlist_search(p.path);
++                Effect::None
++            }
++            ("ple_info", Some(t)) => {
++                if let Some(track) = tracks.get(t) {
++                    self.open_track_info(m, track);
++                }
++                Effect::None
++            }
++            ("ple_select", _) => {
++                self.start_selection(m, tracks, source);
++                Effect::None
++            }
+             ("ple_move", _) => {
+                 self.playlists.moving = Some((index, index));
+                 Effect::None
+             }
++            ("ple_top" | "ple_bottom", _) => {
++                if p.read_only || m.settings.playlist_sort(&p.path) != PlaylistSort::Playlist {
++                    return Some(Effect::None);
++                }
++                let mut order: Vec<usize> = (0..p.entries.len()).collect();
++                let moved = order.remove(index);
++                if menu == "ple_top" {
++                    order.insert(0, moved);
++                } else {
++                    order.push(moved);
++                }
++                Self::saved_order_effect(p, order)
++            }
+             ("ple_remove", _) => Effect::Playlist(Box::new(PlaylistRequest::Edit {
+                 path: p.path,
+                 edit: PlaylistEdit::Remove {
+@@ -673,6 +787,22 @@
+         })
+     }
+ 
++    /// Send a permutation to the existing playlist worker, using the exact
++    /// entries the user saw rather than changing a newer file by position.
++    pub(crate) fn saved_order_effect(p: Playlist, order: Vec<usize>) -> Effect {
++        if order.iter().copied().eq(0..p.entries.len()) {
++            return Effect::None;
++        }
++        Effect::Playlist(Box::new(PlaylistRequest::Edit {
++            path: p.path,
++            edit: PlaylistEdit::Reorder {
++                expected: p.entries,
++                order,
++            },
++            create: false,
++        }))
++    }
++
+     /// While a song is being moved, the wheel (or Up/Down) carries it, Select
+     /// drops it and Back puts it back.
+     pub(crate) fn moving_action(
+@@ -748,6 +878,99 @@
+             Some(new) => m.navigation.filter = new.to_string_lossy().into_owned(),
+             None => Self::back(m),
+         }
++    }
++
++    fn open_playlist_search(&mut self, path: PathBuf) {
++        self.playlists.search_target = Some(path);
++        self.playlists.search_query.clear();
++        self.playlists.search_results.clear();
++        self.keyboard = Some(keyboard::Keyboard::new(keyboard::Purpose::PlaylistSearch, ""));
++    }
++
++    pub(crate) fn finish_playlist_search(&mut self, m: &mut AppModel, tracks: &[Track], query: String) -> Effect {
++        let Some(path) = self.playlists.search_target.clone() else { return Effect::None; };
++        let Some(p) = self.playlists.get(&path) else {
++            self.flash("This playlist is no longer available");
++            return Effect::None;
++        };
++        let folded = fold(&query);
++        if folded.is_empty() {
++            self.flash("Type a song, album or artist");
++            return Effect::None;
++        }
++        let terms: Vec<_> = folded.split_whitespace().collect();
++        let facts = self.facts(tracks, p);
++        // Preserve entry positions and duplicates, even if the file is missing.
++        // Limit sheet allocations on the small player; broad queries can be refined.
++        const LIMIT: usize = 200;
++        let mut rows = Vec::new();
++        let mut total = 0usize;
++        for i in self.shown_order(m, tracks, p) {
++            let e = &p.entries[i];
++            let song = facts.resolved[i].and_then(|t| tracks.get(t));
++            let haystack = if let Some(t) = song {
++                fold(&format!("{} {} {} {} {}", t.title, t.artist, t.album, t.album_artist, t.filename))
++            } else {
++                fold(&format!("{} {}", e.location, e.info.as_deref().unwrap_or("")))
++            };
++            if !terms.iter().all(|term| haystack.contains(term)) { continue; }
++            total += 1;
++            if rows.len() >= LIMIT { continue; }
++            let (label, detail) = if let Some(t) = song {
++                (track_title(t).to_owned(), format!("{} · {}", t.artist, t.album))
++            } else {
++                (missing_label(e), "Not on the player".to_owned())
++            };
++            rows.push(Item::new(label, format!("pl_search_hit:{i}")).with_secondary(detail));
++        }
++        if total == 0 {
++            rows.push(Item::new("No matches", "pl_search_done").with_secondary("Try another search"));
++        } else if total > LIMIT {
++            rows.push(Item::new(format!("Showing {LIMIT} of {total} matches"), "pl_search_done")
++                .with_secondary("Refine the search to see more"));
++        }
++        rows.push(Item::new("Search Again", "pl_search_again"));
++        rows.push(Item::new("Done", "pl_search_done"));
++        self.playlists.search_generation = self.playlists.generation();
++        self.playlists.search_library_stamp = crate::library_stamp(tracks);
++        self.playlists.search_results = rows;
++        self.playlists.search_query = query;
++        self.keyboard = None;
++        m.navigation.context_key = Some("starpop_playlist_search".into());
++        Self::open_modal(m, Modal::ContextMenu);
++        Effect::None
++    }
++
++    pub(crate) fn choose_playlist_search(&mut self, m: &mut AppModel, tracks: &[Track], key: &str) -> Effect {
++        Self::close_modal(m);
++        if key == "pl_search_again" {
++            self.keyboard = Some(keyboard::Keyboard::new(keyboard::Purpose::PlaylistSearch,
++                self.playlists.search_query.clone()));
++            return Effect::None;
++        }
++        let Some(i) = key.strip_prefix("pl_search_hit:").and_then(|i| i.parse::<usize>().ok()) else { return Effect::None; };
++        if self.playlists.search_generation != self.playlists.generation()
++            || self.playlists.search_library_stamp != crate::library_stamp(tracks)
++        {
++            self.flash("Playlist or library changed; search again");
++            return Effect::None;
++        }
++        let Some(path) = self.playlists.search_target.clone() else { return Effect::None; };
++        if self.playlists.get(&path).is_none_or(|p| i >= p.entries.len()) {
++            self.flash("This playlist changed; search again");
++            return Effect::None;
++        }
++        self.selection = None;
++        self.playlists.moving = None;
++        if m.screen != Screen::Playlist || Path::new(&m.navigation.filter) != path {
++            Self::go(m, Screen::Playlist, path.to_string_lossy());
++        }
++        let entry = format!("pl_entry:{i}");
++        if let Some(pos) = self.with_playlist_rows(m, tracks, |rows| rows.iter().position(|r| r.key == entry)) {
++            m.navigation.focus = pos;
++            m.navigation.scroll = 0;
++        }
++        Effect::None
+     }
+ 
+     /// The playlist picker for these songs.
+diff --git a/crates/reborn-ui/src/keyboard.rs b/crates/reborn-ui/src/keyboard.rs
+--- a/crates/reborn-ui/src/keyboard.rs
++++ b/crates/reborn-ui/src/keyboard.rs
+@@ -32,6 +32,7 @@
+     WifiName,
+     RadioSearch,
+     LibrarySearch,
++    PlaylistSearch,
+     /// A new playlist's name, or a playlist's new name.
+     PlaylistNew,
+     PlaylistRename,
+@@ -49,7 +50,7 @@
+             Self::WifiPassword { .. } => 63,
+             // An SSID: up to 32 bytes.
+             Self::WifiName => 32,
+-            Self::RadioSearch | Self::LibrarySearch => 40,
++            Self::RadioSearch | Self::LibrarySearch | Self::PlaylistSearch => 40,
+             Self::PlaylistNew | Self::PlaylistRename => 60,
+             Self::LastFmUser => 32,
+             Self::LastFmPassword { .. } => 64,
+@@ -70,7 +71,7 @@
+         match self {
+             Self::WifiPassword { .. } => "Join",
+             Self::WifiName => "Next",
+-            Self::RadioSearch | Self::LibrarySearch => "Search",
++            Self::RadioSearch | Self::LibrarySearch | Self::PlaylistSearch => "Search",
+             Self::PlaylistNew => "Create",
+             Self::PlaylistRename => "Rename",
+             Self::LastFmUser => "Next",
+@@ -84,6 +85,7 @@
+             Self::WifiName => "Other Network".into(),
+             Self::RadioSearch => "Radio Search".into(),
+             Self::LibrarySearch => "Search".into(),
++            Self::PlaylistSearch => "Search Playlist".into(),
+             Self::PlaylistNew => "New Playlist".into(),
+             Self::PlaylistRename => "Rename Playlist".into(),
+             Self::LastFmUser => "Last.fm Username".into(),
+@@ -101,7 +103,7 @@
+             }
+             Self::WifiName => "Network name".into(),
+             Self::RadioSearch => "Station name".into(),
+-            Self::LibrarySearch => "Artist, album or song".into(),
++            Self::LibrarySearch | Self::PlaylistSearch => "Artist, album or song".into(),
+             Self::PlaylistNew | Self::PlaylistRename => "Playlist name".into(),
+             Self::LastFmUser => "Username".into(),
+             Self::LastFmPassword { username } => format!("Password for “{username}”"),
 diff --git a/crates/reborn-ui/src/context_menus.rs b/crates/reborn-ui/src/context_menus.rs
 --- a/crates/reborn-ui/src/context_menus.rs
 +++ b/crates/reborn-ui/src/context_menus.rs
-@@ -2,12 +2,59 @@
+@@ -2,12 +2,64 @@
  use crate::*;
  
  impl Ui {
@@ -1924,6 +2221,11 @@ diff --git a/crates/reborn-ui/src/context_menus.rs b/crates/reborn-ui/src/contex
              return Effect::None;
          };
          let key = row.key.clone();
++        if m.navigation.modal == Some(Modal::ContextMenu)
++            && m.navigation.context_key.as_deref() == Some("starpop_playlist_search")
++        {
++            return self.choose_playlist_search(m, tracks, &key);
++        }
 +        if m.screen == Screen::TrackInfo
 +            && m.navigation.modal == Some(Modal::ContextMenu)
 +            && m.navigation.context_key.as_deref() == Some("starpop_memberships")
@@ -1944,7 +2246,7 @@ diff --git a/crates/reborn-ui/src/context_menus.rs b/crates/reborn-ui/src/contex
          match m.navigation.modal.clone() {
              Some(Modal::OutputPicker) => {
                  Self::close_modal(m);
-@@ -71,6 +118,13 @@
+@@ -71,6 +123,13 @@
              }
              Some(Modal::Confirm(confirm)) => {
                  if key == "cancel" {
@@ -1958,7 +2260,7 @@ diff --git a/crates/reborn-ui/src/context_menus.rs b/crates/reborn-ui/src/contex
                      Self::close_modal(m);
                      return Effect::None;
                  }
-@@ -114,6 +168,17 @@
+@@ -114,6 +173,17 @@
                          }
                          None => Effect::None,
                      },
@@ -1976,7 +2278,7 @@ diff --git a/crates/reborn-ui/src/context_menus.rs b/crates/reborn-ui/src/contex
                      ConfirmAction::PowerOff => Effect::PowerOff,
                      ConfirmAction::Reboot => Effect::Reboot,
                      ConfirmAction::Platform(task) => Effect::Platform(task),
-@@ -442,11 +507,16 @@
+@@ -442,11 +512,16 @@
              }
              "go_source" => self.go_to_origin(m, tracks),
              "track_info" => {
@@ -1998,7 +2300,7 @@ diff --git a/crates/reborn-ui/src/context_menus.rs b/crates/reborn-ui/src/contex
                  Effect::None
              }
              "queue_play" => queue_target.map(Effect::PlayQueue).unwrap_or(Effect::None),
-@@ -472,7 +542,7 @@
+@@ -472,7 +547,7 @@
                  Effect::None
              }
              "select_songs" => {
@@ -2007,178 +2309,59 @@ diff --git a/crates/reborn-ui/src/context_menus.rs b/crates/reborn-ui/src/contex
                  Effect::None
              }
              "clear_queued" => Effect::ClearQueued,
-diff --git a/crates/reborn-ui/src/playlists_ui.rs b/crates/reborn-ui/src/playlists_ui.rs
---- a/crates/reborn-ui/src/playlists_ui.rs
-+++ b/crates/reborn-ui/src/playlists_ui.rs
-@@ -35,6 +35,9 @@
-     pub target: Option<PathBuf>,
-     /// Bumped whenever `lists` changes (the rows cache's key).
-     generation: u64,
-+    // Selection positions belong only to this generation of the playlist list.
-+    pub(crate) selection_generation: u64,
-+    pub(crate) duplicate_edit: Option<(PathBuf, PlaylistEdit)>,
- }
- 
- /// What a playlist holds in the library, worked out once per change of the
-@@ -519,7 +522,22 @@
-         if let Some(p) = self.menu_playlist(m, key) {
-             // As an album's: Play and Shuffle first (8.36).
-             let mut rows = play_options::menu(play_options::Family::Playlist, true);
--            rows.push(sort_row("pl_sort", m.settings.playlist_sort(&p.path)));
-+            let sort = m.settings.playlist_sort(&p.path);
-+            rows.push(sort_row("pl_sort", sort));
-+            if !p.read_only && p.entries.len() > 1 {
-+                if sort == PlaylistSort::Playlist {
-+                    rows.push(Item::new("Reverse Playlist Order", "pl_reverse"));
-+                    rows.push(Item::new("Shuffle Playlist Order", "pl_shuffle_order"));
-+                } else {
-+                    rows.push(Item::new("Save Current Sort Order", "pl_save_order"));
-+                }
-+            }
-+            if !p.read_only {
-+                if p.entries.len() > 1 {
-+                    rows.push(Item::new("Remove Exact Duplicates", "pl_dedup"));
-+                }
-+                rows.push(Item::new("Undo Last Edit", "pl_undo"));
-+            }
-             if !is_favorites(&p.path) && !p.read_only {
-                 rows.push(Item::new("Rename", "pl_rename"));
-             }
-@@ -551,6 +569,16 @@
-                 // Moving a song only means something in the file's order.
-                 if sort == PlaylistSort::Playlist {
-                     rows.push(Item::new("Move", "ple_move"));
-+                    if let Some((p, i)) = playlist.zip(
-+                        key.strip_prefix("pl_entry:").and_then(|i| i.parse::<usize>().ok())
-+                    ) {
-+                        if i > 0 && i < p.entries.len() {
-+                            rows.push(Item::new("Move to Top", "ple_top"));
-+                        }
-+                        if i < p.entries.len().saturating_sub(1) {
-+                            rows.push(Item::new("Move to Bottom", "ple_bottom"));
-+                        }
-+                    }
-                 }
-                 rows.push(Item::new("Remove from Playlist", "ple_remove"));
-             }
-@@ -559,6 +587,8 @@
-                 Item::new("Go to Album", "ple_album"),
-                 Item::new("Go to Artist", "ple_artist"),
-                 sort_row("ple_sort", sort),
-+                Item::new("Select Songs…", "ple_select"),
-+                Item::new("Song Info", "ple_info"),
-             ]);
-             return rows;
-         }
-@@ -587,6 +617,51 @@
-                     p.path.clone(),
-                     m.settings.playlist_sort(&p.path).next(),
-                 ),
-+                "pl_reverse" | "pl_save_order" | "pl_shuffle_order" => {
-+                    Self::close_modal(m);
-+                    let sort = m.settings.playlist_sort(&p.path);
-+                    if p.read_only || p.entries.len() < 2
-+                        || (menu != "pl_save_order" && sort != PlaylistSort::Playlist)
-+                        || (menu == "pl_save_order" && sort == PlaylistSort::Playlist)
-+                    {
-+                        return Some(Effect::None);
-+                    }
-+                    let order = if menu == "pl_reverse" {
-+                        (0..p.entries.len()).rev().collect()
-+                    } else if menu == "pl_shuffle_order" {
-+                        let mut order: Vec<usize> = (0..p.entries.len()).collect();
-+                        let seed = std::time::SystemTime::now()
-+                            .duration_since(std::time::UNIX_EPOCH)
-+                            .map_or(0, |d| d.as_nanos() as u64);
-+                        reborn_core::queue::shuffle_from(&mut order, 0, seed);
-+                        order
-+                    } else {
-+                        self.shown_order(m, tracks, &p)
-+                    };
-+                    Self::saved_order_effect(p, order)
-+                }
-+                "pl_dedup" => {
-+                    Self::close_modal(m);
-+                    if p.read_only { return Some(Effect::None); }
-+                    let positions = p.duplicate_positions();
-+                    if positions.is_empty() {
-+                        self.flash("No exact duplicates");
-+                        return Some(Effect::None);
-+                    }
-+                    self.playlists.duplicate_edit = Some((p.path, PlaylistEdit::RemoveEntries {
-+                        expected: p.entries,
-+                        positions,
-+                    }));
-+                    Self::open_modal(m, Modal::Confirm(ConfirmAction::RemovePlaylistDuplicates));
-+                    Effect::None
-+                }
-+                "pl_undo" => {
-+                    Self::close_modal(m);
-+                    if p.read_only { return Some(Effect::None); }
-+                    Effect::Playlist(Box::new(PlaylistRequest::Edit {
-+                        path: p.path, edit: PlaylistEdit::Undo, create: false,
-+                    }))
-+                }
-                 "pl_rename" => {
-                     Self::close_modal(m);
-                     self.open_name_keyboard(Some(&p));
-@@ -653,10 +728,33 @@
-                 }
-                 Effect::None
-             }
-+            ("ple_info", Some(t)) => {
-+                if let Some(track) = tracks.get(t) {
-+                    self.open_track_info(m, track);
-+                }
-+                Effect::None
-+            }
-+            ("ple_select", _) => {
-+                self.start_selection(m, tracks, source);
-+                Effect::None
-+            }
-             ("ple_move", _) => {
-                 self.playlists.moving = Some((index, index));
-                 Effect::None
-             }
-+            ("ple_top" | "ple_bottom", _) => {
-+                if p.read_only || m.settings.playlist_sort(&p.path) != PlaylistSort::Playlist {
-+                    return Some(Effect::None);
-+                }
-+                let mut order: Vec<usize> = (0..p.entries.len()).collect();
-+                let moved = order.remove(index);
-+                if menu == "ple_top" {
-+                    order.insert(0, moved);
-+                } else {
-+                    order.push(moved);
-+                }
-+                Self::saved_order_effect(p, order)
-+            }
-             ("ple_remove", _) => Effect::Playlist(Box::new(PlaylistRequest::Edit {
-                 path: p.path,
-                 edit: PlaylistEdit::Remove {
-@@ -671,6 +769,22 @@
-             }
-             _ => Effect::None,
-         })
-+    }
-+
-+    /// Send a permutation to the existing playlist worker, using the exact
-+    /// entries the user saw rather than changing a newer file by position.
-+    pub(crate) fn saved_order_effect(p: Playlist, order: Vec<usize>) -> Effect {
-+        if order.iter().copied().eq(0..p.entries.len()) {
-+            return Effect::None;
-+        }
-+        Effect::Playlist(Box::new(PlaylistRequest::Edit {
-+            path: p.path,
-+            edit: PlaylistEdit::Reorder {
-+                expected: p.entries,
-+                order,
-+            },
-+            create: false,
-+        }))
+@@ -510,6 +585,7 @@
+             Outcome::Done => {
+                 let text = k.text.trim().to_owned();
+                 match k.purpose.clone() {
++                    Purpose::PlaylistSearch => self.finish_playlist_search(m, tracks, text),
+                     purpose @ (Purpose::PlaylistNew | Purpose::PlaylistRename) => {
+                         if text.is_empty() {
+                             self.flash("Type a name for the playlist");
+diff --git a/crates/reborn-ui/src/rows.rs b/crates/reborn-ui/src/rows.rs
+--- a/crates/reborn-ui/src/rows.rs
++++ b/crates/reborn-ui/src/rows.rs
+@@ -49,6 +49,7 @@
+             self.favorite_row(m, tracks, self.current_index(m, tracks)),
+             Item::new("Add to Playlist…", "add_playlist"),
+             Item::new("Lyrics", "lyrics"),
++            Item::new("Song Info", "track_info"),
+             // Back to where the music came from (#25, #60): the Go to
+             // row of that place, Go to Album's for a playlist or folder.
+             match self.origin_label(m) {
+@@ -308,6 +309,14 @@
      }
  
-     /// While a song is being moved, the wheel (or Up/Down) carries it, Select
+     pub(crate) fn context_rows(&self, m: &AppModel, tracks: &[Track]) -> Vec<Item> {
++        if m.navigation.context_key.as_deref() == Some("starpop_playlist_search") {
++            return self.playlists.search_results.clone();
++        }
++        if m.screen == Screen::TrackInfo
++            && m.navigation.context_key.as_deref() == Some("starpop_memberships")
++        {
++            return self.song_memberships.clone();
++        }
+         if m.screen == Screen::NowPlaying {
+             return self.playing_rows(m, tracks);
+         }
+@@ -354,6 +363,7 @@
+             if Self::selects(m.screen) {
+                 rows.push(Item::new("Select Songs…", "select_songs"));
+             }
++            rows.push(Item::new("Song Info", "track_info"));
+             return rows;
+         }
+         // An album, artist, genre or folder row, the search's Play All.
+@@ -601,7 +611,10 @@
+             Some(Modal::ContextMenu) => {
+                 let key = m.navigation.context_key.as_deref();
+                 let named = match m.screen {
++                    _ if key == Some("starpop_playlist_search") => Some("Playlist Search".into()),
+                     Screen::NowPlaying => Some("Now Playing".to_owned()),
++                    Screen::TrackInfo if key == Some("starpop_memberships") =>
++                        Some("In Playlists".to_owned()),
+                     Screen::Bluetooth => self.device(key).map(|d| d.name.clone()),
+                     Screen::Wifi => key.and_then(|k| k.strip_prefix("saved:")).and_then(|id| {
+                         self.wifi
 diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
 --- a/crates/reborn-ui/src/tests.rs
 +++ b/crates/reborn-ui/src/tests.rs
@@ -2265,26 +2448,27 @@ diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
  fn add_to_playlist_from_a_song_new_playlist_and_the_favorites_heart() {
      use reborn_core::{playlist::PlaylistEdit, PlaylistRequest};
      let (mut ui, mut m) = playlists_app();
-@@ -5447,6 +5492,7 @@
+@@ -5447,6 +5492,8 @@
              "Play Next",
              "Add to Queue",
              "Sort",
 +            "Undo Last Edit",
++            "Search Playlist…",
              "Duplicate",
              "Clear Playlist",
              "Move"
-@@ -5790,8 +5836,8 @@
+@@ -5790,8 +5837,8 @@
      assert_eq!(row(&ui, &m).secondary, "Off");
      m.settings.scrobble_log = true;
      assert_eq!(row(&ui, &m).secondary, "Log file");
 -    // Library: Scan for Music, Storage, Wi-Fi Share and Last.fm.
-+    // Library: Scan for Music, Storage, Wi-Fi Share, Last.fm and Trash.
 -    assert_eq!(ui.rows(&m, &m.library.tracks).len(), 4);
++    // Library: Scan for Music, Storage, Wi-Fi Share, Last.fm and Trash.
 +    assert_eq!(ui.rows(&m, &m.library.tracks).len(), 5);
      assert_eq!(select_key(&mut ui, &mut m, "lastfm"), Effect::None);
      assert_eq!(m.screen, Screen::LastFm);
      // A build without the app key: the log still works.
-@@ -6910,7 +6956,7 @@
+@@ -6910,7 +6957,7 @@
      let tracks = m.library.tracks.clone();
      let rows = ui.modal_rows_public(m, &tracks);
      ui.model_action(m, Action::Back);
@@ -2293,7 +2477,7 @@ diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
      rows.into_iter()
          .filter(|r| r.label.starts_with("Go to"))
          .map(|r| (r.label, r.key))
-@@ -7072,7 +7118,8 @@
+@@ -7072,7 +7119,8 @@
              "Add to Playlist…",
              "Go to Album",
              "Go to Artist",
@@ -2303,7 +2487,7 @@ diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
          ]
      );
      // Up Next: a song to come, then the song playing.
-@@ -7089,7 +7136,8 @@
+@@ -7089,7 +7137,8 @@
              "Add to Playlist…",
              "Go to Album",
              "Go to Artist",
@@ -2313,7 +2497,7 @@ diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
          ]
      );
      m.navigation.focus = 0;
-@@ -7101,13 +7149,14 @@
+@@ -7101,13 +7150,14 @@
              "Go to Album",
              "Go to Artist",
              "Save Up Next as Playlist…",
@@ -2330,7 +2514,7 @@ diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
      assert!(!now.iter().any(|l| l.contains("as Playlist")));
      // An album, a playlist and a playlist's song.
      let mut m = app(Screen::Albums);
-@@ -7807,6 +7856,159 @@
+@@ -7807,6 +7857,186 @@
      })
      .unwrap();
      assert_eq!(old.shuffle_mode(), ShuffleMode::Songs);
@@ -2375,6 +2559,33 @@ diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
 +        Effect::Playlist(Box::new(PlaylistRequest::Edit {
 +            path, edit: PlaylistEdit::Undo, create: false,
 +        })));
++}
++
++#[test]
++fn starpop_playlist_search_jumps_to_exact_entry_and_rejects_stale_results() {
++    let (mut ui, mut m) = playlists_app();
++    select_key(&mut ui, &mut m, "playlist:2");
++    m.navigation.focus = 0;
++    assert_eq!(menu_select(&mut ui, &mut m, "pl_search"), Effect::None);
++    ui.keyboard.as_mut().unwrap().text = "LOST song".into();
++    assert_eq!(ui.model_action(&mut m, Action::ContextMenu), Effect::None);
++    let rows = ui.modal_rows_public(&m, &m.library.tracks);
++    assert_eq!(rows[0].key, "pl_search_hit:2");
++    assert_eq!(rows[0].label, "Lost Song");
++    m.navigation.modal_focus = 0;
++    assert_eq!(ui.model_action(&mut m, Action::Select), Effect::None);
++    assert_eq!(m.navigation.focus, 4);
++    assert_eq!(m.screen, Screen::Playlist);
++    menu_select(&mut ui, &mut m, "pl_search");
++    ui.keyboard.as_mut().unwrap().text = "lost".into();
++    ui.model_action(&mut m, Action::ContextMenu);
++    let path = PathBuf::from(&m.navigation.filter);
++    let mut p = ui.playlists.get(&path).unwrap().clone();
++    p.entries.reverse();
++    ui.playlists.replace(p);
++    m.navigation.modal_focus = 0;
++    assert_eq!(ui.model_action(&mut m, Action::Select), Effect::None);
++    assert!(ui.notice.as_ref().is_some());
 +}
 +
 +#[test]
