@@ -1,328 +1,3 @@
-diff --git a/crates/reborn-core/src/playlist.rs b/crates/reborn-core/src/playlist.rs
---- a/crates/reborn-core/src/playlist.rs
-+++ b/crates/reborn-core/src/playlist.rs
-@@ -58,6 +58,17 @@
-         to: usize,
-         location: String,
-     },
-+    /// Persist a new ordering of every entry, guarded by the complete
-+    /// snapshot shown on the player. The worker reads the file fresh.
-+    Reorder {
-+        expected: Vec<PlaylistEntry>,
-+        order: Vec<usize>,
-+    },
-+    /// Remove specific positions from exactly the playlist the user saw.
-+    RemoveEntries {
-+        expected: Vec<PlaylistEntry>,
-+        positions: Vec<usize>,
-+    },
-     /// Every entry whose location is one of these (Favorites' heart).
-     RemoveLocations(Vec<String>),
-     /// Every entry: the playlist stays, empty (Y2Linux #103).
-@@ -94,6 +105,44 @@
-                 let entry = self.entries.remove(*from);
-                 self.entries.insert((*to).min(self.entries.len()), entry);
-             }
-+            PlaylistEdit::Reorder { expected, order } => {
-+                if self.entries.as_slice() != expected.as_slice() {
-+                    return Err("The playlist changed. Open it again and retry.".into());
-+                }
-+                if order.len() != self.entries.len() {
-+                    return Err("Invalid playlist order.".into());
-+                }
-+                // Validate before mutating anything: each original position
-+                // must occur exactly once, even for repeated song paths.
-+                let mut seen = vec![false; order.len()];
-+                for &i in order {
-+                    let used = seen.get_mut(i).ok_or("Invalid playlist order.")?;
-+                    if *used {
-+                        return Err("Invalid playlist order.".into());
-+                    }
-+                    *used = true;
-+                }
-+                self.entries = order.iter().map(|&i| self.entries[i].clone()).collect();
-+            }
-+            PlaylistEdit::RemoveEntries { expected, positions } => {
-+                if self.entries.as_slice() != expected.as_slice() {
-+                    return Err("The playlist changed. Open it again and retry.".into());
-+                }
-+                let mut removed = vec![false; self.entries.len()];
-+                for &i in positions {
-+                    let slot = removed.get_mut(i).ok_or("Invalid playlist position.")?;
-+                    if *slot {
-+                        return Err("Invalid playlist position.".into());
-+                    }
-+                    *slot = true;
-+                }
-+                let mut i = 0;
-+                self.entries.retain(|_| {
-+                    let keep = !removed[i];
-+                    i += 1;
-+                    keep
-+                });
-+            }
-             PlaylistEdit::RemoveLocations(locations) => {
-                 self.entries.retain(|e| !locations.contains(&e.location));
-             }
-@@ -105,3 +154,119 @@
- 
- /// A playlist holds at most this many entries.
- pub const MAX_ENTRIES: usize = 20_000;
-+
-+#[cfg(test)]
-+mod starpop_reorder_tests {
-+    use super::*;
-+
-+    fn playlist() -> Playlist {
-+        Playlist {
-+            entries: vec![
-+                PlaylistEntry {
-+                    location: "same.flac".into(),
-+                    info: Some("#EXTINF:10,First".into()),
-+                    extra: vec!["#comment".into()],
-+                },
-+                PlaylistEntry {
-+                    location: "missing.flac".into(),
-+                    ..Default::default()
-+                },
-+                PlaylistEntry {
-+                    location: "same.flac".into(),
-+                    info: Some("#EXTINF:10,Second".into()),
-+                    ..Default::default()
-+                },
-+            ],
-+            trailer: vec!["#trailer".into()],
-+            encoding: TextEncoding::Utf16Le,
-+            ..Default::default()
-+        }
-+    }
-+
-+    #[test]
-+    fn reorder_preserves_every_entry_metadata_and_encoding() {
-+        let mut p = playlist();
-+        let original = p.clone();
-+        p.apply(&PlaylistEdit::Reorder {
-+            expected: original.entries.clone(),
-+            order: vec![2, 0, 1],
-+        }).unwrap();
-+        assert_eq!(p.entries, vec![
-+            original.entries[2].clone(),
-+            original.entries[0].clone(),
-+            original.entries[1].clone(),
-+        ]);
-+        assert_eq!(p.trailer, original.trailer);
-+        assert_eq!(p.encoding, original.encoding);
-+    }
-+
-+    #[test]
-+    fn stale_snapshot_invalid_permutations_and_read_only_are_rejected() {
-+        let mut p = playlist();
-+        let original = p.clone();
-+        for order in [vec![0, 0, 2], vec![0, 1, 3], vec![0, 1], vec![0, 1, 2, 3]] {
-+            assert!(p.apply(&PlaylistEdit::Reorder {
-+                expected: original.entries.clone(),
-+                order,
-+            }).is_err());
-+            assert_eq!(p, original);
-+        }
-+        let mut stale = original.entries.clone();
-+        stale[0].info = None;
-+        assert!(p.apply(&PlaylistEdit::Reorder {
-+            expected: stale,
-+            order: vec![2, 1, 0],
-+        }).is_err());
-+        assert_eq!(p, original);
-+        p.read_only = true;
-+        assert!(p.apply(&PlaylistEdit::Reorder {
-+            expected: original.entries.clone(),
-+            order: vec![2, 1, 0],
-+        }).is_err());
-+        assert_eq!(p.entries, original.entries);
-+    }
-+
-+    #[test]
-+    fn bulk_remove_keeps_other_copies_and_rejects_stale_or_invalid_requests() {
-+        let mut p = playlist();
-+        let original = p.clone();
-+        for positions in [vec![0, 0], vec![0, 3]] {
-+            assert!(p.apply(&PlaylistEdit::RemoveEntries {
-+                expected: original.entries.clone(),
-+                positions,
-+            }).is_err());
-+            assert_eq!(p, original);
-+        }
-+        let mut stale = original.entries.clone();
-+        stale.swap(0, 2);
-+        assert!(p.apply(&PlaylistEdit::RemoveEntries {
-+            expected: stale,
-+            positions: vec![0],
-+        }).is_err());
-+        assert_eq!(p, original);
-+        p.apply(&PlaylistEdit::RemoveEntries {
-+            expected: original.entries.clone(),
-+            positions: vec![0, 1],
-+        }).unwrap();
-+        assert_eq!(p.entries, vec![original.entries[2].clone()]);
-+        assert_eq!(p.trailer, original.trailer);
-+        assert_eq!(p.encoding, original.encoding);
-+    }
-+
-+    #[test]
-+    fn large_playlist_retains_all_positions() {
-+        let mut p = Playlist {
-+            entries: (0..MAX_ENTRIES).map(|i| PlaylistEntry {
-+                location: format!("{i}.flac"),
-+                ..Default::default()
-+            }).collect(),
-+            ..Default::default()
-+        };
-+        let original = p.entries.clone();
-+        p.apply(&PlaylistEdit::Reorder {
-+            expected: original.clone(),
-+            order: (0..MAX_ENTRIES).rev().collect(),
-+        }).unwrap();
-+        assert!(p.entries.iter().eq(original.iter().rev()));
-+    }
-+}
-diff --git a/crates/reborn-core/src/lib.rs b/crates/reborn-core/src/lib.rs
---- a/crates/reborn-core/src/lib.rs
-+++ b/crates/reborn-core/src/lib.rs
-@@ -755,6 +755,7 @@
-     DeletePlaylist,
-     /// Take every song out of a playlist (Y2Linux #103).
-     ClearPlaylist,
-+    RemovePlaylistSelection,
-     Platform(PlatformTask),
-     /// The one-time question after the update: send error reports or not.
-     ReportsQuestion,
-diff --git a/crates/reborn-ui/src/playlists_ui.rs b/crates/reborn-ui/src/playlists_ui.rs
---- a/crates/reborn-ui/src/playlists_ui.rs
-+++ b/crates/reborn-ui/src/playlists_ui.rs
-@@ -35,6 +35,8 @@
-     pub target: Option<PathBuf>,
-     /// Bumped whenever `lists` changes (the rows cache's key).
-     generation: u64,
-+    // Selection positions belong only to this generation of the playlist list.
-+    pub(crate) selection_generation: u64,
- }
- 
- /// What a playlist holds in the library, worked out once per change of the
-@@ -519,7 +521,15 @@
-         if let Some(p) = self.menu_playlist(m, key) {
-             // As an album's: Play and Shuffle first (8.36).
-             let mut rows = play_options::menu(play_options::Family::Playlist, true);
--            rows.push(sort_row("pl_sort", m.settings.playlist_sort(&p.path)));
-+            let sort = m.settings.playlist_sort(&p.path);
-+            rows.push(sort_row("pl_sort", sort));
-+            if !p.read_only && p.entries.len() > 1 {
-+                if sort == PlaylistSort::Playlist {
-+                    rows.push(Item::new("Reverse Playlist Order", "pl_reverse"));
-+                } else {
-+                    rows.push(Item::new("Save Current Sort Order", "pl_save_order"));
-+                }
-+            }
-             if !is_favorites(&p.path) && !p.read_only {
-                 rows.push(Item::new("Rename", "pl_rename"));
-             }
-@@ -551,6 +561,16 @@
-                 // Moving a song only means something in the file's order.
-                 if sort == PlaylistSort::Playlist {
-                     rows.push(Item::new("Move", "ple_move"));
-+                    if let Some((p, i)) = playlist.zip(
-+                        key.strip_prefix("pl_entry:").and_then(|i| i.parse::<usize>().ok())
-+                    ) {
-+                        if i > 0 && i < p.entries.len() {
-+                            rows.push(Item::new("Move to Top", "ple_top"));
-+                        }
-+                        if i < p.entries.len().saturating_sub(1) {
-+                            rows.push(Item::new("Move to Bottom", "ple_bottom"));
-+                        }
-+                    }
-                 }
-                 rows.push(Item::new("Remove from Playlist", "ple_remove"));
-             }
-@@ -559,6 +579,7 @@
-                 Item::new("Go to Album", "ple_album"),
-                 Item::new("Go to Artist", "ple_artist"),
-                 sort_row("ple_sort", sort),
-+                Item::new("Select Songs…", "ple_select"),
-             ]);
-             return rows;
-         }
-@@ -587,6 +608,22 @@
-                     p.path.clone(),
-                     m.settings.playlist_sort(&p.path).next(),
-                 ),
-+                "pl_reverse" | "pl_save_order" => {
-+                    Self::close_modal(m);
-+                    let sort = m.settings.playlist_sort(&p.path);
-+                    if p.read_only || p.entries.len() < 2
-+                        || (menu == "pl_reverse" && sort != PlaylistSort::Playlist)
-+                        || (menu == "pl_save_order" && sort == PlaylistSort::Playlist)
-+                    {
-+                        return Some(Effect::None);
-+                    }
-+                    let order = if menu == "pl_reverse" {
-+                        (0..p.entries.len()).rev().collect()
-+                    } else {
-+                        self.shown_order(m, tracks, &p)
-+                    };
-+                    Self::saved_order_effect(p, order)
-+                }
-                 "pl_rename" => {
-                     Self::close_modal(m);
-                     self.open_name_keyboard(Some(&p));
-@@ -653,10 +690,27 @@
-                 }
-                 Effect::None
-             }
-+            ("ple_select", _) => {
-+                self.start_selection(m, source);
-+                Effect::None
-+            }
-             ("ple_move", _) => {
-                 self.playlists.moving = Some((index, index));
-                 Effect::None
-             }
-+            ("ple_top" | "ple_bottom", _) => {
-+                if p.read_only || m.settings.playlist_sort(&p.path) != PlaylistSort::Playlist {
-+                    return Some(Effect::None);
-+                }
-+                let mut order: Vec<usize> = (0..p.entries.len()).collect();
-+                let moved = order.remove(index);
-+                if menu == "ple_top" {
-+                    order.insert(0, moved);
-+                } else {
-+                    order.push(moved);
-+                }
-+                Self::saved_order_effect(p, order)
-+            }
-             ("ple_remove", _) => Effect::Playlist(Box::new(PlaylistRequest::Edit {
-                 path: p.path,
-                 edit: PlaylistEdit::Remove {
-@@ -671,6 +725,22 @@
-             }
-             _ => Effect::None,
-         })
-+    }
-+
-+    /// Send a permutation to the existing playlist worker, using the exact
-+    /// entries the user saw rather than changing a newer file by position.
-+    pub(crate) fn saved_order_effect(p: Playlist, order: Vec<usize>) -> Effect {
-+        if order.iter().copied().eq(0..p.entries.len()) {
-+            return Effect::None;
-+        }
-+        Effect::Playlist(Box::new(PlaylistRequest::Edit {
-+            path: p.path,
-+            edit: PlaylistEdit::Reorder {
-+                expected: p.entries,
-+                order,
-+            },
-+            create: false,
-+        }))
-     }
- 
-     /// While a song is being moved, the wheel (or Up/Down) carries it, Select
 diff --git a/crates/reborn-ui/src/up_next.rs b/crates/reborn-ui/src/up_next.rs
 --- a/crates/reborn-ui/src/up_next.rs
 +++ b/crates/reborn-ui/src/up_next.rs
@@ -555,39 +230,6 @@ diff --git a/crates/reborn-ui/src/views_playlists.rs b/crates/reborn-ui/src/view
              c.text_mid_right(
                  WIDTH - 40.,
                  y + 26.,
-diff --git a/crates/reborn-ui/src/lib.rs b/crates/reborn-ui/src/lib.rs
---- a/crates/reborn-ui/src/lib.rs
-+++ b/crates/reborn-ui/src/lib.rs
-@@ -801,6 +801,7 @@
-         ConfirmAction::ClearCache => "Clear",
-         ConfirmAction::DeletePlaylist => "Delete",
-         ConfirmAction::ClearPlaylist => "Clear",
-+        ConfirmAction::RemovePlaylistSelection => "Remove",
-         ConfirmAction::PowerOff => "Power Off",
-         ConfirmAction::Reboot => "Restart",
-         ConfirmAction::Platform(PlatformTask::UpdateApply) => "Restart and Install",
-@@ -825,6 +826,10 @@
-         ConfirmAction::ClearPlaylist => (
-             "Clear This Playlist?",
-             "Every song is taken out of it. The playlist stays, and so do your songs.",
-+        ),
-+        ConfirmAction::RemovePlaylistSelection => (
-+            "Remove Selected Songs?",
-+            "Only the selected playlist entries are removed. Your music files stay.",
-         ),
-         ConfirmAction::ClearQueue => (
-             "Clear Upcoming Songs?",
-diff --git a/crates/reborn-ui/src/context_menus.rs b/crates/reborn-ui/src/context_menus.rs
---- a/crates/reborn-ui/src/context_menus.rs
-+++ b/crates/reborn-ui/src/context_menus.rs
-@@ -114,6 +114,7 @@
-                         }
-                         None => Effect::None,
-                     },
-+                    ConfirmAction::RemovePlaylistSelection => self.confirm_playlist_removal(m),
-                     ConfirmAction::PowerOff => Effect::PowerOff,
-                     ConfirmAction::Reboot => Effect::Reboot,
-                     ConfirmAction::Platform(task) => Effect::Platform(task),
 diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
 --- a/crates/reborn-ui/src/tests.rs
 +++ b/crates/reborn-ui/src/tests.rs
@@ -644,3 +286,658 @@ diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
  fn add_to_playlist_from_a_song_new_playlist_and_the_favorites_heart() {
      use reborn_core::{playlist::PlaylistEdit, PlaylistRequest};
      let (mut ui, mut m) = playlists_app();
+diff --git a/crates/reborn-core/src/playlist.rs b/crates/reborn-core/src/playlist.rs
+--- a/crates/reborn-core/src/playlist.rs
++++ b/crates/reborn-core/src/playlist.rs
+@@ -58,6 +58,19 @@
+         to: usize,
+         location: String,
+     },
++    /// Persist a new ordering of every entry, guarded by the complete
++    /// snapshot shown on the player. The worker reads the file fresh.
++    Reorder {
++        expected: Vec<PlaylistEntry>,
++        order: Vec<usize>,
++    },
++    /// Remove specific positions from exactly the playlist the user saw.
++    RemoveEntries {
++        expected: Vec<PlaylistEntry>,
++        positions: Vec<usize>,
++    },
++    /// Restore the worker's last exact-byte backup, if the file still matches.
++    Undo,
+     /// Every entry whose location is one of these (Favorites' heart).
+     RemoveLocations(Vec<String>),
+     /// Every entry: the playlist stays, empty (Y2Linux #103).
+@@ -65,6 +78,14 @@
+ }
+ 
+ impl Playlist {
++    /// Only exact repeated path strings; no fuzzy title or filename matching.
++    pub fn duplicate_positions(&self) -> Vec<usize> {
++        let mut seen = std::collections::HashSet::new();
++        self.entries.iter().enumerate()
++            .filter_map(|(i, e)| (!seen.insert(e.location.as_str())).then_some(i))
++            .collect()
++    }
++
+     /// Apply an edit; an entry that is not where the edit expects it is an
+     /// error ("changed on the computer").
+     pub fn apply(&mut self, edit: &PlaylistEdit) -> Result<(), String> {
+@@ -94,10 +115,49 @@
+                 let entry = self.entries.remove(*from);
+                 self.entries.insert((*to).min(self.entries.len()), entry);
+             }
++            PlaylistEdit::Reorder { expected, order } => {
++                if self.entries.as_slice() != expected.as_slice() {
++                    return Err("The playlist changed. Open it again and retry.".into());
++                }
++                if order.len() != self.entries.len() {
++                    return Err("Invalid playlist order.".into());
++                }
++                // Validate before mutating anything: each original position
++                // must occur exactly once, even for repeated song paths.
++                let mut seen = vec![false; order.len()];
++                for &i in order {
++                    let used = seen.get_mut(i).ok_or("Invalid playlist order.")?;
++                    if *used {
++                        return Err("Invalid playlist order.".into());
++                    }
++                    *used = true;
++                }
++                self.entries = order.iter().map(|&i| self.entries[i].clone()).collect();
++            }
++            PlaylistEdit::RemoveEntries { expected, positions } => {
++                if self.entries.as_slice() != expected.as_slice() {
++                    return Err("The playlist changed. Open it again and retry.".into());
++                }
++                let mut removed = vec![false; self.entries.len()];
++                for &i in positions {
++                    let slot = removed.get_mut(i).ok_or("Invalid playlist position.")?;
++                    if *slot {
++                        return Err("Invalid playlist position.".into());
++                    }
++                    *slot = true;
++                }
++                let mut i = 0;
++                self.entries.retain(|_| {
++                    let keep = !removed[i];
++                    i += 1;
++                    keep
++                });
++            }
+             PlaylistEdit::RemoveLocations(locations) => {
+                 self.entries.retain(|e| !locations.contains(&e.location));
+             }
+             PlaylistEdit::Clear => self.entries.clear(),
++            PlaylistEdit::Undo => return Err("Undo requires the playlist file worker.".into()),
+         }
+         Ok(())
+     }
+@@ -105,3 +165,136 @@
+ 
+ /// A playlist holds at most this many entries.
+ pub const MAX_ENTRIES: usize = 20_000;
++
++#[cfg(test)]
++mod starpop_reorder_tests {
++    use super::*;
++
++    fn playlist() -> Playlist {
++        Playlist {
++            entries: vec![
++                PlaylistEntry {
++                    location: "same.flac".into(),
++                    info: Some("#EXTINF:10,First".into()),
++                    extra: vec!["#comment".into()],
++                },
++                PlaylistEntry {
++                    location: "missing.flac".into(),
++                    ..Default::default()
++                },
++                PlaylistEntry {
++                    location: "same.flac".into(),
++                    info: Some("#EXTINF:10,Second".into()),
++                    ..Default::default()
++                },
++            ],
++            trailer: vec!["#trailer".into()],
++            encoding: TextEncoding::Utf16Le,
++            ..Default::default()
++        }
++    }
++
++    #[test]
++    fn reorder_preserves_every_entry_metadata_and_encoding() {
++        let mut p = playlist();
++        let original = p.clone();
++        p.apply(&PlaylistEdit::Reorder {
++            expected: original.entries.clone(),
++            order: vec![2, 0, 1],
++        }).unwrap();
++        assert_eq!(p.entries, vec![
++            original.entries[2].clone(),
++            original.entries[0].clone(),
++            original.entries[1].clone(),
++        ]);
++        assert_eq!(p.trailer, original.trailer);
++        assert_eq!(p.encoding, original.encoding);
++    }
++
++    #[test]
++    fn stale_snapshot_invalid_permutations_and_read_only_are_rejected() {
++        let mut p = playlist();
++        let original = p.clone();
++        for order in [vec![0, 0, 2], vec![0, 1, 3], vec![0, 1], vec![0, 1, 2, 3]] {
++            assert!(p.apply(&PlaylistEdit::Reorder {
++                expected: original.entries.clone(),
++                order,
++            }).is_err());
++            assert_eq!(p, original);
++        }
++        let mut stale = original.entries.clone();
++        stale[0].info = None;
++        assert!(p.apply(&PlaylistEdit::Reorder {
++            expected: stale,
++            order: vec![2, 1, 0],
++        }).is_err());
++        assert_eq!(p, original);
++        p.read_only = true;
++        assert!(p.apply(&PlaylistEdit::Reorder {
++            expected: original.entries.clone(),
++            order: vec![2, 1, 0],
++        }).is_err());
++        assert_eq!(p.entries, original.entries);
++    }
++
++    #[test]
++    fn bulk_remove_keeps_other_copies_and_rejects_stale_or_invalid_requests() {
++        let mut p = playlist();
++        let original = p.clone();
++        for positions in [vec![0, 0], vec![0, 3]] {
++            assert!(p.apply(&PlaylistEdit::RemoveEntries {
++                expected: original.entries.clone(),
++                positions,
++            }).is_err());
++            assert_eq!(p, original);
++        }
++        let mut stale = original.entries.clone();
++        stale.swap(0, 2);
++        assert!(p.apply(&PlaylistEdit::RemoveEntries {
++            expected: stale,
++            positions: vec![0],
++        }).is_err());
++        assert_eq!(p, original);
++        p.apply(&PlaylistEdit::RemoveEntries {
++            expected: original.entries.clone(),
++            positions: vec![0, 1],
++        }).unwrap();
++        assert_eq!(p.entries, vec![original.entries[2].clone()]);
++        assert_eq!(p.trailer, original.trailer);
++        assert_eq!(p.encoding, original.encoding);
++    }
++
++    #[test]
++    fn exact_duplicates_keep_first_and_do_not_match_other_paths() {
++        let mut p = playlist();
++        p.entries.push(PlaylistEntry {
++            location: "SAME.flac".into(),
++            ..Default::default()
++        });
++        assert_eq!(p.duplicate_positions(), vec![2]);
++        p.apply(&PlaylistEdit::RemoveEntries {
++            expected: p.entries.clone(),
++            positions: p.duplicate_positions(),
++        }).unwrap();
++        assert_eq!(p.entries.len(), 3);
++        assert_eq!(p.entries[0].info.as_deref(), Some("#EXTINF:10,First"));
++        assert_eq!(p.entries[2].location, "SAME.flac");
++    }
++
++    #[test]
++    fn large_playlist_retains_all_positions() {
++        let mut p = Playlist {
++            entries: (0..MAX_ENTRIES).map(|i| PlaylistEntry {
++                location: format!("{i}.flac"),
++                ..Default::default()
++            }).collect(),
++            ..Default::default()
++        };
++        let original = p.entries.clone();
++        p.apply(&PlaylistEdit::Reorder {
++            expected: original.clone(),
++            order: (0..MAX_ENTRIES).rev().collect(),
++        }).unwrap();
++        assert!(p.entries.iter().eq(original.iter().rev()));
++    }
++}
+diff --git a/crates/reborn-core/src/lib.rs b/crates/reborn-core/src/lib.rs
+--- a/crates/reborn-core/src/lib.rs
++++ b/crates/reborn-core/src/lib.rs
+@@ -755,6 +755,8 @@
+     DeletePlaylist,
+     /// Take every song out of a playlist (Y2Linux #103).
+     ClearPlaylist,
++    RemovePlaylistSelection,
++    RemovePlaylistDuplicates,
+     Platform(PlatformTask),
+     /// The one-time question after the update: send error reports or not.
+     ReportsQuestion,
+diff --git a/crates/reborn-ui/src/playlists_ui.rs b/crates/reborn-ui/src/playlists_ui.rs
+--- a/crates/reborn-ui/src/playlists_ui.rs
++++ b/crates/reborn-ui/src/playlists_ui.rs
+@@ -35,6 +35,9 @@
+     pub target: Option<PathBuf>,
+     /// Bumped whenever `lists` changes (the rows cache's key).
+     generation: u64,
++    // Selection positions belong only to this generation of the playlist list.
++    pub(crate) selection_generation: u64,
++    pub(crate) duplicate_edit: Option<(PathBuf, PlaylistEdit)>,
+ }
+ 
+ /// What a playlist holds in the library, worked out once per change of the
+@@ -519,7 +522,22 @@
+         if let Some(p) = self.menu_playlist(m, key) {
+             // As an album's: Play and Shuffle first (8.36).
+             let mut rows = play_options::menu(play_options::Family::Playlist, true);
+-            rows.push(sort_row("pl_sort", m.settings.playlist_sort(&p.path)));
++            let sort = m.settings.playlist_sort(&p.path);
++            rows.push(sort_row("pl_sort", sort));
++            if !p.read_only && p.entries.len() > 1 {
++                if sort == PlaylistSort::Playlist {
++                    rows.push(Item::new("Reverse Playlist Order", "pl_reverse"));
++                    rows.push(Item::new("Shuffle Playlist Order", "pl_shuffle_order"));
++                } else {
++                    rows.push(Item::new("Save Current Sort Order", "pl_save_order"));
++                }
++            }
++            if !p.read_only {
++                if p.entries.len() > 1 {
++                    rows.push(Item::new("Remove Exact Duplicates", "pl_dedup"));
++                }
++                rows.push(Item::new("Undo Last Edit", "pl_undo"));
++            }
+             if !is_favorites(&p.path) && !p.read_only {
+                 rows.push(Item::new("Rename", "pl_rename"));
+             }
+@@ -551,6 +569,16 @@
+                 // Moving a song only means something in the file's order.
+                 if sort == PlaylistSort::Playlist {
+                     rows.push(Item::new("Move", "ple_move"));
++                    if let Some((p, i)) = playlist.zip(
++                        key.strip_prefix("pl_entry:").and_then(|i| i.parse::<usize>().ok())
++                    ) {
++                        if i > 0 && i < p.entries.len() {
++                            rows.push(Item::new("Move to Top", "ple_top"));
++                        }
++                        if i < p.entries.len().saturating_sub(1) {
++                            rows.push(Item::new("Move to Bottom", "ple_bottom"));
++                        }
++                    }
+                 }
+                 rows.push(Item::new("Remove from Playlist", "ple_remove"));
+             }
+@@ -559,6 +587,7 @@
+                 Item::new("Go to Album", "ple_album"),
+                 Item::new("Go to Artist", "ple_artist"),
+                 sort_row("ple_sort", sort),
++                Item::new("Select Songs…", "ple_select"),
+             ]);
+             return rows;
+         }
+@@ -587,6 +616,51 @@
+                     p.path.clone(),
+                     m.settings.playlist_sort(&p.path).next(),
+                 ),
++                "pl_reverse" | "pl_save_order" | "pl_shuffle_order" => {
++                    Self::close_modal(m);
++                    let sort = m.settings.playlist_sort(&p.path);
++                    if p.read_only || p.entries.len() < 2
++                        || (menu != "pl_save_order" && sort != PlaylistSort::Playlist)
++                        || (menu == "pl_save_order" && sort == PlaylistSort::Playlist)
++                    {
++                        return Some(Effect::None);
++                    }
++                    let order = if menu == "pl_reverse" {
++                        (0..p.entries.len()).rev().collect()
++                    } else if menu == "pl_shuffle_order" {
++                        let mut order: Vec<usize> = (0..p.entries.len()).collect();
++                        let seed = std::time::SystemTime::now()
++                            .duration_since(std::time::UNIX_EPOCH)
++                            .map_or(0, |d| d.as_nanos() as u64);
++                        reborn_core::queue::shuffle_from(&mut order, 0, seed);
++                        order
++                    } else {
++                        self.shown_order(m, tracks, &p)
++                    };
++                    Self::saved_order_effect(p, order)
++                }
++                "pl_dedup" => {
++                    Self::close_modal(m);
++                    if p.read_only { return Some(Effect::None); }
++                    let positions = p.duplicate_positions();
++                    if positions.is_empty() {
++                        self.flash("No exact duplicates");
++                        return Some(Effect::None);
++                    }
++                    self.playlists.duplicate_edit = Some((p.path, PlaylistEdit::RemoveEntries {
++                        expected: p.entries,
++                        positions,
++                    }));
++                    Self::open_modal(m, Modal::Confirm(ConfirmAction::RemovePlaylistDuplicates));
++                    Effect::None
++                }
++                "pl_undo" => {
++                    Self::close_modal(m);
++                    if p.read_only { return Some(Effect::None); }
++                    Effect::Playlist(Box::new(PlaylistRequest::Edit {
++                        path: p.path, edit: PlaylistEdit::Undo, create: false,
++                    }))
++                }
+                 "pl_rename" => {
+                     Self::close_modal(m);
+                     self.open_name_keyboard(Some(&p));
+@@ -653,10 +727,27 @@
+                 }
+                 Effect::None
+             }
++            ("ple_select", _) => {
++                self.start_selection(m, source);
++                Effect::None
++            }
+             ("ple_move", _) => {
+                 self.playlists.moving = Some((index, index));
+                 Effect::None
+             }
++            ("ple_top" | "ple_bottom", _) => {
++                if p.read_only || m.settings.playlist_sort(&p.path) != PlaylistSort::Playlist {
++                    return Some(Effect::None);
++                }
++                let mut order: Vec<usize> = (0..p.entries.len()).collect();
++                let moved = order.remove(index);
++                if menu == "ple_top" {
++                    order.insert(0, moved);
++                } else {
++                    order.push(moved);
++                }
++                Self::saved_order_effect(p, order)
++            }
+             ("ple_remove", _) => Effect::Playlist(Box::new(PlaylistRequest::Edit {
+                 path: p.path,
+                 edit: PlaylistEdit::Remove {
+@@ -671,6 +762,22 @@
+             }
+             _ => Effect::None,
+         })
++    }
++
++    /// Send a permutation to the existing playlist worker, using the exact
++    /// entries the user saw rather than changing a newer file by position.
++    pub(crate) fn saved_order_effect(p: Playlist, order: Vec<usize>) -> Effect {
++        if order.iter().copied().eq(0..p.entries.len()) {
++            return Effect::None;
++        }
++        Effect::Playlist(Box::new(PlaylistRequest::Edit {
++            path: p.path,
++            edit: PlaylistEdit::Reorder {
++                expected: p.entries,
++                order,
++            },
++            create: false,
++        }))
+     }
+ 
+     /// While a song is being moved, the wheel (or Up/Down) carries it, Select
+diff --git a/crates/reborn-ui/src/lib.rs b/crates/reborn-ui/src/lib.rs
+--- a/crates/reborn-ui/src/lib.rs
++++ b/crates/reborn-ui/src/lib.rs
+@@ -801,6 +801,7 @@
+         ConfirmAction::ClearCache => "Clear",
+         ConfirmAction::DeletePlaylist => "Delete",
+         ConfirmAction::ClearPlaylist => "Clear",
++        ConfirmAction::RemovePlaylistSelection | ConfirmAction::RemovePlaylistDuplicates => "Remove",
+         ConfirmAction::PowerOff => "Power Off",
+         ConfirmAction::Reboot => "Restart",
+         ConfirmAction::Platform(PlatformTask::UpdateApply) => "Restart and Install",
+@@ -825,6 +826,14 @@
+         ConfirmAction::ClearPlaylist => (
+             "Clear This Playlist?",
+             "Every song is taken out of it. The playlist stays, and so do your songs.",
++        ),
++        ConfirmAction::RemovePlaylistDuplicates => (
++            "Remove Exact Duplicates?",
++            "Keep the first entry for each identical file path. Music files stay.",
++        ),
++        ConfirmAction::RemovePlaylistSelection => (
++            "Remove Selected Songs?",
++            "Only the selected playlist entries are removed. Your music files stay.",
+         ),
+         ConfirmAction::ClearQueue => (
+             "Clear Upcoming Songs?",
+diff --git a/crates/reborn-ui/src/context_menus.rs b/crates/reborn-ui/src/context_menus.rs
+--- a/crates/reborn-ui/src/context_menus.rs
++++ b/crates/reborn-ui/src/context_menus.rs
+@@ -71,6 +71,9 @@
+             }
+             Some(Modal::Confirm(confirm)) => {
+                 if key == "cancel" {
++                    if confirm == ConfirmAction::RemovePlaylistDuplicates {
++                        self.playlists.duplicate_edit = None;
++                    }
+                     Self::close_modal(m);
+                     return Effect::None;
+                 }
+@@ -112,6 +115,13 @@
+                                 create: false,
+                             }))
+                         }
++                        None => Effect::None,
++                    },
++                    ConfirmAction::RemovePlaylistSelection => self.confirm_playlist_removal(m),
++                    ConfirmAction::RemovePlaylistDuplicates => match self.playlists.duplicate_edit.take() {
++                        Some((path, edit)) => Effect::Playlist(Box::new(reborn_core::PlaylistRequest::Edit {
++                            path, edit, create: false,
++                        })),
+                         None => Effect::None,
+                     },
+                     ConfirmAction::PowerOff => Effect::PowerOff,
+diff --git a/crates/reborn-platform/src/playlists.rs b/crates/reborn-platform/src/playlists.rs
+--- a/crates/reborn-platform/src/playlists.rs
++++ b/crates/reborn-platform/src/playlists.rs
+@@ -2,7 +2,7 @@
+ //! them back safely. Matching entries to library songs is the UI's job
+ //! (`reborn_ui::playlist_index`); nothing here needs the library.
+ 
+-use reborn_core::playlist::{Playlist, PlaylistEntry, TextEncoding, MAX_ENTRIES};
++use reborn_core::playlist::{Playlist, PlaylistEdit, PlaylistEntry, TextEncoding, MAX_ENTRIES};
+ use std::path::{Path, PathBuf};
+ 
+ /// A playlist file larger than this is not read.
+@@ -302,6 +302,114 @@
+         .map_err(|e| format!("Couldn't save the playlist: {e}"))
+ }
+ 
++// One exact-byte undo record per playlist, hidden from discovery.
++const UNDO_MAGIC: &[u8; 8] = b"SPUNDO01";
++const MAX_UNDO_BYTES: u64 = 16 + 2 * MAX_BYTES;
++
++fn undo_path(path: &Path) -> Result<PathBuf, String> {
++    let name = path.file_name().and_then(|n| n.to_str()).ok_or("Invalid playlist name")?;
++    Ok(path.with_file_name(format!(".{name}.starpop-undo")))
++}
++
++fn bounded_regular(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
++    use std::io::Read;
++    use std::os::unix::fs::OpenOptionsExt;
++    let f = std::fs::OpenOptions::new().read(true)
++        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
++        .open(path).map_err(|e| e.to_string())?;
++    let meta = f.metadata().map_err(|e| e.to_string())?;
++    if !meta.is_file() || meta.len() > limit {
++        return Err("Playlist or backup is not a regular bounded file.".into());
++    }
++    let mut out = Vec::new();
++    f.take(limit + 1).read_to_end(&mut out).map_err(|e| e.to_string())?;
++    if out.len() as u64 > limit {
++        return Err("Playlist or backup is too large.".into());
++    }
++    Ok(out)
++}
++
++fn write_record(path: &Path, previous: &[u8], current: &[u8]) -> Result<(), String> {
++    use std::io::Write;
++    use std::os::unix::fs::OpenOptionsExt;
++    let parent = path.parent().ok_or("Missing backup folder")?;
++    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
++        .map_err(|e| e.to_string())?.as_nanos();
++    let temp = parent.join(format!(".starpop-undo-{}-{nonce}.tmp", std::process::id()));
++    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
++        .open(&temp).map_err(|e| e.to_string())?;
++    let result = (|| -> std::io::Result<()> {
++        f.write_all(UNDO_MAGIC)?;
++        f.write_all(&(current.len() as u64).to_le_bytes())?;
++        f.write_all(current)?;
++        f.write_all(previous)?;
++        f.sync_all()?;
++        drop(f);
++        std::fs::rename(&temp, path)?;
++        std::fs::File::open(parent)?.sync_all()
++    })();
++    if result.is_err() { let _ = std::fs::remove_file(&temp); }
++    result.map_err(|e| format!("Couldn't save playlist backup: {e}"))
++}
++
++/// Save old and intended new bytes before the existing atomic playlist write.
++/// Undo refuses even a one-byte change made externally.
++pub fn apply_with_undo(playlist: &mut Playlist, edit: &PlaylistEdit) -> Result<(), String> {
++    if playlist.read_only {
++        return Err("This playlist is too large to change on the player.".into());
++    }
++    let path = playlist.path.clone();
++    let raw = bounded_regular(&path, MAX_BYTES)?;
++    let (text, encoding) = decode(&raw);
++    let parsed = parse(&text);
++    if parsed.entries != playlist.entries || parsed.trailer != playlist.trailer
++        || parsed.read_only || encoding != playlist.encoding
++        || current_stamp(&path) != Some(playlist.stamp)
++    {
++        return Err("The playlist changed. Open it again and retry.".into());
++    }
++    let backup = undo_path(&path)?;
++    if *edit == PlaylistEdit::Undo {
++        let record = bounded_regular(&backup, MAX_UNDO_BYTES)
++            .map_err(|_| "No readable backup for this playlist".to_owned())?;
++        if record.len() < 16 || &record[..8] != UNDO_MAGIC {
++            return Err("Invalid playlist backup.".into());
++        }
++        let len = u64::from_le_bytes(record[8..16].try_into().unwrap());
++        if len > MAX_BYTES || len as usize > record.len() - 16 {
++            return Err("Invalid playlist backup.".into());
++        }
++        let (expected, previous) = record[16..].split_at(len as usize);
++        if previous.len() as u64 > MAX_BYTES || expected != raw.as_slice() || previous == expected {
++            return Err("Playlist changed since the last edit; undo refused.".into());
++        }
++        if bounded_regular(&path, MAX_BYTES)? != raw {
++            return Err("The playlist changed. Open it again and retry.".into());
++        }
++        reborn_core::atomic_write(&path, previous).map_err(|e| e.to_string())?;
++        *playlist = read(&path)?;
++        return Ok(());
++    }
++    let mut changed = playlist.clone();
++    changed.apply(edit)?;
++    if changed.entries == playlist.entries && changed.trailer == playlist.trailer {
++        return Ok(());
++    }
++    let (after, _) = encode(&serialize(&changed), changed.encoding);
++    if after.len() as u64 > MAX_BYTES {
++        return Err("The edited playlist would exceed 8 MB.".into());
++    }
++    write_record(&backup, &raw, &after)?;
++    if bounded_regular(&path, MAX_BYTES)? != raw {
++        return Err("The playlist changed. Open it again and retry.".into());
++    }
++    let (stamp, encoding) = write(&changed)?;
++    changed.stamp = stamp;
++    changed.encoding = encoding;
++    *playlist = changed;
++    Ok(())
++}
++
+ /// Characters a file name on the SD card (exFAT) or a computer cannot hold.
+ pub fn file_name_for(name: &str) -> Option<String> {
+     let cleaned: String = name
+@@ -553,6 +661,54 @@
+             .collect();
+         found.sort();
+         assert_eq!(found, ["Music/Album/album.M3U", "Playlists/Mix.m3u8"]);
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++}
++
++#[cfg(test)]
++mod starpop_undo_tests {
++    use super::*;
++
++    #[test]
++    fn restores_exact_bytes_and_refuses_external_changes() {
++        let dir = std::env::temp_dir().join(format!("starpop-undo-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let path = dir.join("Test.m3u8");
++        let original = b"\xef\xbb\xbf#EXTM3U\r\n#comment\r\na.flac\r\n\r\nb.flac\r\n";
++        std::fs::write(&path, original).unwrap();
++        let mut playlist = read(&path).unwrap();
++        let edit = PlaylistEdit::RemoveEntries {
++            expected: playlist.entries.clone(), positions: vec![1],
++        };
++        apply_with_undo(&mut playlist, &edit).unwrap();
++        let edited = std::fs::read(&path).unwrap();
++        assert_ne!(edited, original);
++        assert_eq!(discover(&[dir.clone()]), vec![path.clone()]);
++        std::fs::write(&path, b"a.flac\n# changed on USB\n").unwrap();
++        let mut changed = read(&path).unwrap();
++        assert!(apply_with_undo(&mut changed, &PlaylistEdit::Undo).is_err());
++        assert_eq!(std::fs::read(&path).unwrap(), b"a.flac\n# changed on USB\n");
++        std::fs::write(&path, edited).unwrap();
++        let mut playlist = read(&path).unwrap();
++        apply_with_undo(&mut playlist, &PlaylistEdit::Undo).unwrap();
++        assert_eq!(std::fs::read(&path).unwrap(), original);
++        assert!(apply_with_undo(&mut playlist, &PlaylistEdit::Undo).is_err());
++        assert_eq!(std::fs::read(&path).unwrap(), original);
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[test]
++    fn malformed_record_cannot_change_playlist() {
++        let dir = std::env::temp_dir().join(format!("starpop-bad-undo-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let path = dir.join("Test.m3u");
++        std::fs::write(&path, b"a.flac\n").unwrap();
++        std::fs::write(undo_path(&path).unwrap(), b"SPUNDO01bad").unwrap();
++        let mut p = read(&path).unwrap();
++        assert!(apply_with_undo(&mut p, &PlaylistEdit::Undo).is_err());
++        assert_eq!(std::fs::read(&path).unwrap(), b"a.flac\n");
+         std::fs::remove_dir_all(dir).unwrap();
+     }
+ }
+diff --git a/app/reborn/src/playlists.rs b/app/reborn/src/playlists.rs
+--- a/app/reborn/src/playlists.rs
++++ b/app/reborn/src/playlists.rs
+@@ -229,8 +229,12 @@
+                 }
+                 Err(e) => return Err(e),
+             };
+-            playlist.apply(&edit)?;
+-            save(&mut playlist)?;
++            if created {
++                playlist.apply(&edit)?;
++                save(&mut playlist)?;
++            } else {
++                files::apply_with_undo(&mut playlist, &edit)?;
++            }
+             Ok(Reply::Saved { playlist, created })
+         })()
+         .unwrap_or_else(Reply::Failed),
