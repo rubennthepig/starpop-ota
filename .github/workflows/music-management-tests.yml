@@ -24,7 +24,7 @@ jobs:
       - name: Install graphics dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libdrm-dev libgbm-dev libegl1-mesa-dev libgles2-mesa-dev libdbus-1-dev libblkid-dev libasound2-dev libavformat-dev libavcodec-dev libavutil-dev libavfilter-dev libswresample-dev libswscale-dev
+          sudo apt-get install -y build-essential pkg-config libdrm-dev libgbm-dev libegl1-mesa-dev libgles2-mesa-dev libdbus-1-dev libblkid-dev libasound2-dev libavformat-dev libavcodec-dev libavutil-dev libavfilter-dev libswresample-dev libswscale-dev exfatprogs
       - name: Fetch exact upstream and check patch
         env:
           BASELINE: ${{ matrix.baseline }}
@@ -46,3 +46,17 @@ jobs:
       - name: Check integrated application
         working-directory: upstream
         run: cargo check --locked --offline -p reborn --bin reborn
+
+      - name: Exercise Trash on a real exFAT filesystem
+        if: matrix.baseline == 'baseline-294'
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d "$RUNNER_TEMP/starpop-exfat.XXXXXX")
+          trap 'if mountpoint -q "$scratch/mnt"; then sudo umount "$scratch/mnt"; fi; rm -rf "$scratch"' EXIT
+          truncate -s 128M "$scratch/card.img"
+          mkfs.exfat "$scratch/card.img"
+          mkdir "$scratch/mnt"
+          sudo mount -o loop,uid="$(id -u)",gid="$(id -g)" "$scratch/card.img" "$scratch/mnt"
+          TMPDIR="$scratch/mnt" cargo test --locked --offline -p reborn-platform storage::trash::tests::move_preserves_inode_and_bytes_restore_never_overwrites -- --exact
+          TMPDIR="$scratch/mnt" cargo test --locked --offline -p reborn-platform storage::trash::tests::purge_checks_record_and_source_and_only_unlinks_payload -- --exact
