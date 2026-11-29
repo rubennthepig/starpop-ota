@@ -24,7 +24,7 @@ jobs:
       - name: Install graphics dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libdrm-dev libgbm-dev libegl1-mesa-dev libgles2-mesa-dev
+          sudo apt-get install -y build-essential pkg-config libdrm-dev libgbm-dev libegl1-mesa-dev libgles2-mesa-dev libdbus-1-dev
       - name: Fetch exact upstream and check patch
         env:
           BASELINE: ${{ matrix.baseline }}
@@ -34,9 +34,11 @@ jobs:
           git -C upstream apply --check "$GITHUB_WORKSPACE/patches/music-management.patch"
           git -C upstream apply "$GITHUB_WORKSPACE/patches/music-management.patch"
           git -C upstream diff --check
-      - name: Compile and test core and UI
+      - name: Compile and test core, UI, platform and playlist worker
         working-directory: upstream
         run: |
           set -euo pipefail
+          mkdir -p crates/reborn-platform/tests
+          printf '%s\n' '#[path = "../../../app/reborn/src/playlists.rs"] mod worker;' > crates/reborn-platform/tests/starpop_playlist_worker.rs
           cargo fmt --all
-          cargo test --locked --offline -p reborn-core -p reborn-ui
+          cargo test --locked --offline -p reborn-core -p reborn-ui -p reborn-platform
