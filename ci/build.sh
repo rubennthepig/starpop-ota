@@ -50,6 +50,14 @@ PYRGB
   fi
   git -C "$name" commit -m 'Apply tested Starpop customizations'
 done
+# The development candidate is explicitly opt-in. The existing production
+# OTA job does not set this flag and retains its original behavior.
+if [[ ${STARPOP_MUSIC_MANAGEMENT:-0} == 1 ]]; then
+  git -C Y2Reborn apply --check "$channel/patches/music-management.patch"
+  git -C Y2Reborn apply --index "$channel/patches/music-management.patch"
+  git -C Y2Reborn diff --cached --check
+  git -C Y2Reborn commit -m 'Apply validated music management features'
+fi
 python3 - "$channel/public-key.json" <<'PY'
 import json, pathlib, sys
 pub=json.loads(pathlib.Path(sys.argv[1]).read_text())['public_key_hex']
