@@ -26,7 +26,27 @@ done
 git -C Y2Linux diff --quiet baseline-275 HEAD -- tools/production/layout.py tests/fixtures/production/MT6582_Android_scatter.txt tools/update/package.py || { echo 'Partition or OTA package format changed; manual review required'; exit 1; }
 for pair in Y2Linux:linux Y2Reborn:reborn; do
   name=${pair%:*}; patch=${pair#*:}
-  git -C "$name" apply --3way --index "$channel/patches/$patch.patch"
+  if [[ $name == Y2Reborn && $tag == baseline-294 ]]; then
+    # Baseline 294 adds storage_use beside the Starpop module declaration.
+    # Adapt exactly that text hunk, retaining the archived binary asset and
+    # every other customization byte. Refuse unexpected upstream context.
+    reborn_patch="$RUNNER_TEMP/starpop-reborn-294.patch"
+    python3 - "$channel/patches/reborn.patch" "$reborn_patch" "$name/crates/reborn-ui/src/lib.rs" <<'PY294'
+from pathlib import Path
+import sys
+original, output, source = map(Path, sys.argv[1:])
+patch = original.read_bytes()
+old = b"@@ -41,6 +41,7 @@ mod search;\n mod search_flow;\n mod selects;\n pub mod skin;\n+mod starpop;\n mod text;\n pub mod theme;\n mod time_zone;\n"
+new = b"@@ -41,7 +41,8 @@ mod search;\n mod search_flow;\n mod selects;\n pub mod skin;\n+mod starpop;\n mod storage_use;\n mod text;\n pub mod theme;\n mod time_zone;\n"
+context = b"mod search_flow;\nmod selects;\npub mod skin;\nmod storage_use;\nmod text;\npub mod theme;\nmod time_zone;\n"
+assert patch.count(old) == 1 and source.read_bytes().count(context) == 1, "unexpected module declaration context"
+output.write_bytes(patch.replace(old, new, 1))
+PY294
+    git -C "$name" apply --check "$reborn_patch"
+    git -C "$name" apply --index "$reborn_patch"
+  else
+    git -C "$name" apply --3way --index "$channel/patches/$patch.patch"
+  fi
   if [[ $name == Y2Reborn ]]; then
     # The boot animation is raw RGB bytes, not whitespace-sensitive text.
     # Verify its exact Git blob against the archived patch before excluding
