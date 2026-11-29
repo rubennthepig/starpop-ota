@@ -555,143 +555,6 @@ diff --git a/crates/reborn-library/src/lib.rs b/crates/reborn-library/src/lib.rs
          name.as_encoded_bytes(),
          b".Spotlight-V100" | b".fseventsd" | b".Trashes" | b".TemporaryItems"
      )
-diff --git a/crates/reborn-core/src/lib.rs b/crates/reborn-core/src/lib.rs
---- a/crates/reborn-core/src/lib.rs
-+++ b/crates/reborn-core/src/lib.rs
-@@ -596,6 +596,47 @@
-     Delete(std::path::PathBuf),
- }
- 
-+/// A song's identity and revision as shown to the listener.
-+#[derive(Clone, Debug, PartialEq, Eq)]
-+pub struct TrashTrack {
-+    pub source_id: String,
-+    pub path: PathBuf,
-+    pub size: u64,
-+    pub mtime: i64,
-+}
-+impl From<&Track> for TrashTrack {
-+    fn from(t: &Track) -> Self {
-+        Self { source_id: t.source_id.clone(), path: t.path.clone(), size: t.size, mtime: t.mtime }
-+    }
-+}
-+impl TrashTrack {
-+    pub fn matches(&self, t: &Track) -> bool {
-+        self.source_id == t.source_id && self.path == t.path && self.size == t.size && self.mtime == t.mtime
-+    }
-+}
-+
-+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-+pub struct TrashEntry {
-+    pub id: String,
-+    pub source_id: String,
-+    pub relative: PathBuf,
-+    pub title: String,
-+    pub artist: String,
-+    pub size: u64,
-+    pub mtime: i64,
-+    pub deleted_at: u64,
-+}
-+
-+pub const MAX_TRASH_BATCH: usize = 20;
-+
-+#[derive(Clone, Debug, PartialEq, Eq)]
-+pub enum TrashRequest {
-+    Refresh,
-+    Move(Vec<TrashTrack>),
-+    Restore(TrashEntry),
-+    Purge(Vec<TrashEntry>),
-+}
-+
- /// Settings > Last.fm requests. A password lives only in `Login` on its way
- /// to the one sign-in request and is never printed.
- #[derive(Clone, PartialEq, Eq)]
-@@ -755,6 +796,12 @@
-     DeletePlaylist,
-     /// Take every song out of a playlist (Y2Linux #103).
-     ClearPlaylist,
-+    RemovePlaylistSelection,
-+    RemovePlaylistDuplicates,
-+    TrashMove,
-+    TrashRestore,
-+    TrashPurge,
-+    TrashEmpty,
-     Platform(PlatformTask),
-     /// The one-time question after the update: send error reports or not.
-     ReportsQuestion,
-@@ -1572,6 +1619,7 @@
-     StopPlayback,
-     Radio(RadioRequest),
-     Playlist(Box<PlaylistRequest>),
-+    Trash(Box<TrashRequest>),
-     LastFm(LastFmRequest),
-     SetScrobbleLog(bool),
-     /// Settings → System → Software Update → Update Notifications (Y2Reborn #97).
-diff --git a/crates/reborn-ui/src/lib.rs b/crates/reborn-ui/src/lib.rs
---- a/crates/reborn-ui/src/lib.rs
-+++ b/crates/reborn-ui/src/lib.rs
-@@ -491,6 +491,12 @@
-     wifi_join_seen: u64,
-     /// Playlist files as read, and what the Playlist screens are doing.
-     pub playlists: playlists_ui::PlaylistsView,
-+    /// Snapshot of matching playlist rows, built once when the listener asks.
-+    pub(crate) song_memberships: Vec<Item>,
-+    pub trash_entries: Vec<reborn_core::TrashEntry>,
-+    pub trash_warnings: Vec<String>,
-+    pub(crate) trash_pending: Option<reborn_core::TrashRequest>,
-+    pub(crate) selection_library_stamp: Option<(usize, usize)>,
-     /// Which library song each playlist entry names.
-     playlist_index: RefCell<playlist_index::Index>,
-     playlist_rows_cache: RefCell<Option<(playlists_ui::RowsKey, Vec<Item>)>>,
-@@ -801,6 +807,10 @@
-         ConfirmAction::ClearCache => "Clear",
-         ConfirmAction::DeletePlaylist => "Delete",
-         ConfirmAction::ClearPlaylist => "Clear",
-+        ConfirmAction::TrashMove => "Move to Trash",
-+        ConfirmAction::TrashRestore => "Restore",
-+        ConfirmAction::TrashPurge | ConfirmAction::TrashEmpty => "Delete Permanently",
-+        ConfirmAction::RemovePlaylistSelection | ConfirmAction::RemovePlaylistDuplicates => "Remove",
-         ConfirmAction::PowerOff => "Power Off",
-         ConfirmAction::Reboot => "Restart",
-         ConfirmAction::Platform(PlatformTask::UpdateApply) => "Restart and Install",
-@@ -818,6 +828,22 @@
- 
- fn confirm_copy(action: ConfirmAction) -> (&'static str, &'static str) {
-     match action {
-+        ConfirmAction::TrashMove => (
-+            "Move Selected Music to Trash?",
-+            "Files stay on their storage and can be restored. Playlist entries stay. Playback must be paused.",
-+        ),
-+        ConfirmAction::TrashRestore => (
-+            "Restore This Song?",
-+            "Return the file to its original folder, without replacing any file there.",
-+        ),
-+        ConfirmAction::TrashPurge => (
-+            "Permanently Delete This Song?",
-+            "The audio file will be removed from storage. This cannot be undone.",
-+        ),
-+        ConfirmAction::TrashEmpty => (
-+            "Permanently Empty Listed Trash?",
-+            "Deletes the listed files on connected storages. This cannot be undone.",
-+        ),
-         ConfirmAction::DeletePlaylist => (
-             "Delete This Playlist?",
-             "The playlist file is deleted from the player. Your songs stay.",
-@@ -825,6 +851,14 @@
-         ConfirmAction::ClearPlaylist => (
-             "Clear This Playlist?",
-             "Every song is taken out of it. The playlist stays, and so do your songs.",
-+        ),
-+        ConfirmAction::RemovePlaylistDuplicates => (
-+            "Remove Exact Duplicates?",
-+            "Keep the first entry for each identical file path. Music files stay.",
-+        ),
-+        ConfirmAction::RemovePlaylistSelection => (
-+            "Remove Selected Songs?",
-+            "Only the selected playlist entries are removed. Your music files stay.",
-         ),
-         ConfirmAction::ClearQueue => (
-             "Clear Upcoming Songs?",
 diff --git a/crates/reborn-ui/src/actions.rs b/crates/reborn-ui/src/actions.rs
 --- a/crates/reborn-ui/src/actions.rs
 +++ b/crates/reborn-ui/src/actions.rs
@@ -859,57 +722,6 @@ diff --git a/crates/reborn-ui/src/pages.rs b/crates/reborn-ui/src/pages.rs
  }
  
  pub fn khz(rate: u32) -> String {
-diff --git a/crates/reborn-ui/src/pages/library.rs b/crates/reborn-ui/src/pages/library.rs
---- a/crates/reborn-ui/src/pages/library.rs
-+++ b/crates/reborn-ui/src/pages/library.rs
-@@ -7,6 +7,39 @@
-     if m.navigation.filter == crate::SHARE {
-         return share(ui);
-     }
-+    if m.navigation.filter == "starpop_trash" {
-+        let mut rows = vec![row("Refresh", "starpop_trash_refresh", "")];
-+        if !ui.trash_entries.is_empty() {
-+            rows.push(row("Empty Listed Trash", "starpop_trash_empty",
-+                crate::components::count(ui.trash_entries.len(), "song", "songs")));
-+        }
-+        for entry in &ui.trash_entries {
-+            let title = if entry.title.is_empty() {
-+                entry.relative.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("Song".into())
-+            } else { entry.title.clone() };
-+            rows.push(row(&title, &format!("starpop_trash_entry:{}:{}", entry.source_id, entry.id),
-+                format!("{} · {}", entry.artist, human_bytes(entry.size))).with_kind(RowKind::Chevron));
-+        }
-+        let mut page = Page::rows(rows);
-+        if !ui.trash_warnings.is_empty() {
-+            page.status = Some("Some trash records could not be read; their files stay.".into());
-+        } else if ui.trash_entries.is_empty() {
-+            page.status = Some("No deleted songs on connected storages.".into());
-+        }
-+        return page;
-+    }
-+    if m.navigation.filter.starts_with("starpop_trash_item:") {
-+        let key = m.navigation.filter.trim_start_matches("starpop_trash_item:");
-+        let Some(entry) = ui.trash_entries.iter().find(|entry| format!("{}:{}", entry.source_id, entry.id) == key) else {
-+            return Page::rows(vec![row("Back", "back", "")]);
-+        };
-+        return Page::rows(vec![
-+            row("Restore Song", "starpop_trash_restore", &entry.title),
-+            row("Delete Permanently", "starpop_trash_purge", human_bytes(entry.size)),
-+            row("Original Path", &format!("value:Original Path\u{1f}{}", entry.relative.display()), entry.relative.to_string_lossy()),
-+            row("Back", "back", ""),
-+        ]);
-+    }
-     // Short enough for the value column; the root row counts the songs too.
-     let scan = if m.library.scanning {
-         "Scanning…".to_owned()
-@@ -29,6 +62,7 @@
-             row("Storage", "storage", storage).with_kind(RowKind::Chevron),
-             row("Wi-Fi Share", "wifi_share", "Copy music from a phone").with_kind(RowKind::Chevron),
-             row("Last.fm", "lastfm", lastfm_summary(ui, m)).with_kind(RowKind::Chevron),
-+            row("Trash", "starpop_trash_open", "Restore or delete songs").with_kind(RowKind::Chevron),
-         ])
-     }
- }
 diff --git a/crates/reborn-ui/src/screens.rs b/crates/reborn-ui/src/screens.rs
 --- a/crates/reborn-ui/src/screens.rs
 +++ b/crates/reborn-ui/src/screens.rs
@@ -930,17 +742,6 @@ diff --git a/crates/reborn-ui/src/screens.rs b/crates/reborn-ui/src/screens.rs
          Screen::SettingsLibrary => "Library".into(),
          Screen::SettingsDisplay if m.navigation.filter == crate::BATTERY_SAVER => {
              "Battery Saver".into()
-diff --git a/app/reborn/src/runtime/effects.rs b/app/reborn/src/runtime/effects.rs
---- a/app/reborn/src/runtime/effects.rs
-+++ b/app/reborn/src/runtime/effects.rs
-@@ -151,6 +151,7 @@
-                 self.checkpoint();
-             }
-             Effect::Playlist(request) => self.playlist(*request)?,
-+            Effect::Trash(request) => self.trash_request(*request)?,
-             Effect::SetCodecPreference(preference) => self.on_set_codec_preference(preference)?,
-             Effect::WifiDisconnect => self
-                 .wifi
 diff --git a/crates/reborn-ui/src/up_next.rs b/crates/reborn-ui/src/up_next.rs
 --- a/crates/reborn-ui/src/up_next.rs
 +++ b/crates/reborn-ui/src/up_next.rs
@@ -2140,7 +1941,45 @@ diff --git a/crates/reborn-platform/src/storage.rs b/crates/reborn-platform/src/
 diff --git a/app/reborn/src/playlists.rs b/app/reborn/src/playlists.rs
 --- a/app/reborn/src/playlists.rs
 +++ b/app/reborn/src/playlists.rs
-@@ -78,13 +78,25 @@
+@@ -11,7 +11,29 @@
+ use std::path::{Path, PathBuf};
+ use std::sync::mpsc::{channel, Receiver, Sender};
+ 
++pub enum TrashJob {
++    Refresh,
++    Move(Vec<reborn_core::Track>),
++    Restore(reborn_core::TrashEntry),
++    Purge(Vec<reborn_core::TrashEntry>),
++}
++
++pub struct TrashReply {
++    pub listing: Option<reborn_platform::storage::TrashListing>,
++    pub moved: Vec<reborn_core::TrashTrack>,
++    pub count: usize,
++    pub failure: Option<String>,
++    pub rescan: bool,
++}
++
++impl TrashReply {
++    fn failed(error: String, rescan: bool) -> Self {
++        Self { listing: None, moved: vec![], count: 0, failure: Some(error), rescan }
++    }
++}
++
+ pub enum Job {
++    Trash { music: PathBuf, operation: TrashJob },
+     Refresh(Vec<PathBuf>),
+     /// The playlist files a library scan met, per storage it walked whole:
+     /// a refresh reads them instead of walking the storage again (a card of
+@@ -36,6 +58,7 @@
+ }
+ 
+ pub enum Reply {
++    Trash(TrashReply),
+     Listed(Vec<Playlist>),
+     /// A playlist was written; `created` when it is new (the UI opens it).
+     Saved {
+@@ -78,13 +101,31 @@
                      };
                      // Y2Linux 8.27: the SD card is read-only between writes;
                      // a change to a playlist on it runs inside a write window.
@@ -2153,7 +1992,13 @@ diff --git a/app/reborn/src/playlists.rs b/app/reborn/src/playlists.rs
 -                    }
 +                    // Share the SD write holder with the Trash operation.
 +                    // Do not enter or release a second write window concurrently.
-+                    let reply = if on_card(&job) {
++                    let trash_rescan = match &job {
++                        Job::Trash { operation, .. } => Some(!matches!(operation, TrashJob::Refresh)),
++                        _ => None,
++                    };
++                    let reply = if let Some(rescan) = trash_rescan {
++                        isolated(|| run(job)).unwrap_or_else(|e| Reply::Trash(TrashReply::failed(e, rescan)))
++                    } else if on_card(&job) {
 +                        match reborn_platform::storage::try_music_write_guard() {
 +                            Ok(_guard) => {
 +                                match reborn_platform::client::sd_write_window(true) {
@@ -2173,7 +2018,57 @@ diff --git a/app/reborn/src/playlists.rs b/app/reborn/src/playlists.rs
                      known.follow(&reply);
                      let reply = match reply {
                          Reply::Failed(error) if error.contains("os error 30") => Reply::Failed(
-@@ -229,8 +241,12 @@
+@@ -102,14 +143,17 @@
+         Some(Self { jobs, replies })
+     }
+     pub fn send(&self, job: Job) {
+-        let _ = self.jobs.send(job);
++        let _ = self.try_send(job);
+     }
++    pub fn try_send(&self, job: Job) -> Result<(), String> {
++        self.jobs.send(job).map_err(|_| "Music file worker unavailable".into())
++    }
+ }
+ 
+ /// The job writes on the SD card (the platform's mount point).
+ fn on_card(job: &Job) -> bool {
+     let path = match job {
+-        Job::Refresh(_) | Job::Known(_) => return false,
++        Job::Trash { .. } | Job::Refresh(_) | Job::Known(_) => return false,
+         Job::Create { dir, .. } => dir,
+         Job::Edit { path, .. } | Job::Rename { path, .. } => path,
+         Job::Duplicate(path) | Job::Delete(path) => path,
+@@ -198,8 +242,29 @@
+     }
+ }
+ 
++fn run_trash(music: &Path, operation: TrashJob) -> TrashReply {
++    use reborn_platform::storage;
++    let rescan = !matches!(&operation, TrashJob::Refresh);
++    let mut moved = vec![];
++    let (count, failure) = match operation {
++        TrashJob::Refresh => (0, None),
++        TrashJob::Move(tracks) => {
++            let (done, error) = storage::move_to_trash_batch(&tracks, music);
++            moved = done;
++            (moved.len(), error)
++        }
++        TrashJob::Restore(entry) => match storage::restore_trash_entry(&entry, music) {
++            Ok(()) => (1, None),
++            Err(e) => (0, Some(e)),
++        },
++        TrashJob::Purge(entries) => storage::purge_trash_batch(&entries, music),
++    };
++    TrashReply { listing: Some(storage::list_trash(music)), moved, count, failure, rescan }
++}
++
+ fn run(job: Job) -> Reply {
+     match job {
++        Job::Trash { music, operation } => Reply::Trash(run_trash(&music, operation)),
+         // The files to read, as `Known::paths` gave them.
+         Job::Refresh(paths) => Reply::Listed(
+             paths
+@@ -229,8 +294,12 @@
                  }
                  Err(e) => return Err(e),
              };
@@ -2188,10 +2083,45 @@ diff --git a/app/reborn/src/playlists.rs b/app/reborn/src/playlists.rs
              Ok(Reply::Saved { playlist, created })
          })()
          .unwrap_or_else(Reply::Failed),
-@@ -392,6 +408,32 @@
+@@ -392,6 +461,67 @@
          let mut names: Vec<_> = found.iter().map(|p| p.name.clone()).collect();
          names.sort();
          assert_eq!(names, ["Favorites", "Road Trip"]);
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[test]
++    fn trash_worker_sends_a_reply_and_keeps_files_recoverable() {
++        let dir = std::env::temp_dir().join(format!("starpop-worker-trash-{}", reborn_platform::random_u64()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let path = dir.join("Song.flac");
++        std::fs::write(&path, b"audio fixture").unwrap();
++        let meta = std::fs::metadata(&path).unwrap();
++        let song = reborn_core::Track {
++            id: 1, source_id: "internal".into(), path: path.clone(), online: true,
++            title: "Song".into(), size: meta.len(),
++            mtime: meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as i64,
++            ..Default::default()
++        };
++        let worker = Worker::spawn(None).unwrap();
++        worker.try_send(Job::Trash { music: dir.clone(), operation: TrashJob::Move(vec![song.clone()]) }).unwrap();
++        let Reply::Trash(reply) = worker.replies.recv_timeout(std::time::Duration::from_secs(10)).unwrap() else {
++            panic!("wrong worker reply");
++        };
++        assert!(reply.failure.is_none(), "{:?}", reply.failure);
++        assert_eq!(reply.count, 1);
++        assert_eq!(reply.moved, vec![reborn_core::TrashTrack::from(&song)]);
++        assert!(!path.exists());
++        let mut entries = reply.listing.unwrap().entries;
++        assert_eq!(entries.len(), 1);
++        worker.try_send(Job::Trash { music: dir.clone(), operation: TrashJob::Restore(entries.remove(0)) }).unwrap();
++        let Reply::Trash(reply) = worker.replies.recv_timeout(std::time::Duration::from_secs(10)).unwrap() else {
++            panic!("wrong restore reply");
++        };
++        assert!(reply.failure.is_none(), "{:?}", reply.failure);
++        assert_eq!(std::fs::read(&path).unwrap(), b"audio fixture");
++        assert!(reply.listing.unwrap().entries.is_empty());
++        drop(worker);
 +        std::fs::remove_dir_all(dir).unwrap();
 +    }
 +
@@ -2224,97 +2154,402 @@ diff --git a/app/reborn/src/playlists.rs b/app/reborn/src/playlists.rs
 diff --git a/app/reborn/src/runtime/queue.rs b/app/reborn/src/runtime/queue.rs
 --- a/app/reborn/src/runtime/queue.rs
 +++ b/app/reborn/src/runtime/queue.rs
-@@ -2,6 +2,85 @@
+@@ -2,6 +2,100 @@
  use crate::*;
  
  impl Runtime {
-+    /// First device-facing version: storage writes happen while playback is
-+    /// paused/stopped, never in parallel with a library scan or transfer.
++    /// Validate against the authoritative library on the UI thread, then
++    /// hand disk operations to the existing music file worker.
 +    pub(crate) fn trash_request(&mut self, request: reborn_core::TrashRequest) -> Result<(), String> {
 +        use reborn_core::TrashRequest as R;
-+        use reborn_platform::storage;
-+        let music = self.model.settings.music_directory.clone();
-+        let refresh = |ui: &mut Ui| {
-+            let listing = storage::list_trash(&music);
-+            ui.trash_entries = listing.entries;
-+            ui.trash_warnings = listing.warnings;
-+        };
-+        if matches!(&request, R::Refresh) {
-+            refresh(&mut self.ui);
-+            self.dirty.mark_render();
-+            return Ok(());
++        use playlists::TrashJob as J;
++        if self.ui.trash_busy {
++            return Err("Trash is still working".into());
 +        }
-+        if self.model.library.scanning || self.pending_reconfiguration.is_some()
++        let writing = !matches!(&request, R::Refresh);
++        if writing && (self.model.library.scanning || self.pending_reconfiguration.is_some()
++            || self.playback.has_pending_start() || self.lost_peer.is_some()
 +            || self.model.platform.busy.is_some() || !self.ui.share.address.is_empty()
-+            || storage::usb_changes().1
-+            || matches!(self.model.playback, PlaybackState::Playing | PlaybackState::Buffering)
++            || reborn_platform::storage::usb_changes().1
++            || matches!(self.model.playback, PlaybackState::Playing | PlaybackState::Buffering))
 +        {
 +            return Err("Pause playback and finish scans or transfers before editing Trash".into());
 +        }
-+        let mut moved = Vec::new();
-+        let mut count = 0usize;
-+        let mut failure = None;
-+        match request {
-+            R::Refresh => unreachable!(),
++        let operation = match request {
++            R::Refresh => J::Refresh,
++            R::Restore(entry) => J::Restore(entry),
++            R::Purge(entries) => J::Purge(entries),
 +            R::Move(songs) => {
 +                if songs.is_empty() || songs.len() > reborn_core::MAX_TRASH_BATCH {
 +                    return Err("Invalid Trash selection".into());
 +                }
-+                let mut tracks = Vec::new();
++                let index: std::collections::HashMap<_,_> = self.model.library.tracks.iter()
++                    .map(|t| ((t.source_id.as_str(), t.path.as_path()), t)).collect();
++                let mut tracks = Vec::with_capacity(songs.len());
 +                for song in &songs {
-+                    let t = self.model.library.tracks.iter().find(|t| song.matches(t) && t.is_music() && !t.is_radio())
++                    let t = index.get(&(song.source_id.as_str(), song.path.as_path()))
++                        .filter(|t| song.matches(t) && t.is_music() && !t.is_radio() && t.online)
 +                        .ok_or("A selected song changed; select it again")?;
 +                    if self.model.current().is_some_and(|c| c.path == t.path && c.source_id == t.source_id) {
 +                        return Err("Choose another current song before moving this one".into());
 +                    }
-+                    tracks.push(t.clone());
++                    tracks.push((*t).clone());
 +                }
-+                (moved, failure) = storage::move_to_trash_batch(&tracks, &music);
-+                count = moved.len();
++                J::Move(tracks)
 +            }
-+            R::Restore(entry) => {
-+                match storage::restore_trash_entry(&entry, &music) {
-+                    Ok(()) => count = 1,
-+                    Err(e) => failure = Some(e),
-+                }
-+            }
-+            R::Purge(entries) => {
-+                (count, failure) = storage::purge_trash_batch(&entries, &music);
-+            }
++        };
++        self.playlist_worker.as_ref().ok_or("Music file worker unavailable")?
++            .try_send(playlists::Job::Trash {
++                music: self.model.settings.music_directory.clone(),
++                operation,
++            })?;
++        self.ui.trash_busy = true;
++        self.ui.trash_writing = writing;
++        self.ui.flash(if writing { "Working on Trash…" } else { "Reading Trash…" });
++        self.dirty.mark_render();
++        Ok(())
++    }
++
++    pub(crate) fn trash_rescan_tick(&mut self) {
++        if self.trash_rescan_pending && !self.ui.trash_writing && !self.model.library.scanning
++            && !self.sleep_prepared {
++            self.trash_rescan_pending = false;
++            if let Err(error) = self.on_scan_library() { self.fail("trash scan", error); }
 +        }
-+        // Unqueue every occurrence; the current file was refused above.
-+        if !moved.is_empty() {
++    }
++
++    fn trash_reply(&mut self, reply: playlists::TrashReply) {
++        self.ui.trash_busy = false;
++        self.ui.trash_writing = false;
++        if let Some(listing) = reply.listing {
++            self.ui.trash_entries = listing.entries;
++            self.ui.trash_warnings = listing.warnings;
++        }
++        if !reply.moved.is_empty() {
++            let identities: std::collections::HashSet<_> = reply.moved.iter()
++                .map(|s| (s.source_id.as_str(), s.path.as_path())).collect();
++            let revisions: std::collections::HashSet<_> = reply.moved.iter()
++                .map(|s| (s.source_id.as_str(), s.path.as_path(), s.size, s.mtime)).collect();
 +            let ids: Vec<_> = self.model.queue.iter().zip(&self.model.queue_entry_ids)
-+                .filter_map(|(t, id)| moved.iter().any(|s| s.matches(t)).then_some(*id)).collect();
++                .filter_map(|(t, id)| identities.contains(&(t.source_id.as_str(), t.path.as_path())).then_some(*id)).collect();
 +            self.model.remove_entries(&ids);
 +            self.upcoming_changed();
-+            // Replace the vector so library caches see a new allocation.
 +            self.model.library.tracks = self.model.library.tracks.iter()
-+                .filter(|t| !moved.iter().any(|s| s.matches(t))).cloned().collect();
++                .filter(|t| !revisions.contains(&(t.source_id.as_str(), t.path.as_path(), t.size, t.mtime)))
++                .cloned().collect();
 +            self.ui.invalidate_catalog();
 +            self.checkpoint();
 +        }
-+        refresh(&mut self.ui);
-+        // Refresh even on partial failure (e.g. a rename succeeded but sync
-+        // failed). The scanner is the authority for the on-disk library.
-+        let scan = self.on_scan_library();
-+        self.dirty.mark_render();
-+        if let Some(error) = failure {
-+            return Err(format!("{count} completed; {error}"));
++        if reply.rescan {
++            self.trash_rescan_pending = true;
++            self.trash_rescan_tick();
 +        }
-+        scan?;
-+        self.ui.flash(format!("{count} Trash operation(s) completed"));
-+        Ok(())
++        if let Some(error) = reply.failure {
++            self.ui.flash(format!("{} completed; {error}", reply.count));
++        } else if reply.rescan {
++            self.ui.flash(format!("{} Trash operation(s) completed", reply.count));
++        }
++        self.dirty.mark_render();
 +    }
 +
      /// Playlist requests from the Playlist screens and song menus.
      pub(crate) fn playlist(&mut self, request: reborn_core::PlaylistRequest) -> Result<(), String> {
          use reborn_core::PlaylistRequest as R;
+@@ -47,6 +141,7 @@
+     }
+     pub(crate) fn playlist_reply(&mut self, reply: playlists::Reply) {
+         match reply {
++            playlists::Reply::Trash(reply) => self.trash_reply(reply),
+             playlists::Reply::Listed(lists) => self.ui.playlists.set_lists(lists),
+             playlists::Reply::Saved { playlist, created } => {
+                 let path = playlist.path.clone();
+diff --git a/app/reborn/src/runtime/effects.rs b/app/reborn/src/runtime/effects.rs
+--- a/app/reborn/src/runtime/effects.rs
++++ b/app/reborn/src/runtime/effects.rs
+@@ -22,6 +22,10 @@
+         result
+     }
+     fn run_effect(&mut self, e: Effect) -> Result<(), String> {
++        if self.ui.trash_writing && !matches!(&e, Effect::None | Effect::AdjustVolume(_) |
++            Effect::ScreenWake | Effect::ScreenSleep) {
++            return Err("Finish the Trash operation first".into());
++        }
+         // Holding Previous/Next seeks every 90 ms: steps are collected and
+         // applied once, so they never meet a restart still in progress.
+         if let Effect::Seek(direction) = e {
+@@ -151,6 +155,7 @@
+                 self.checkpoint();
+             }
+             Effect::Playlist(request) => self.playlist(*request)?,
++            Effect::Trash(request) => self.trash_request(*request)?,
+             Effect::SetCodecPreference(preference) => self.on_set_codec_preference(preference)?,
+             Effect::WifiDisconnect => self
+                 .wifi
+diff --git a/app/reborn/src/main_loop.rs b/app/reborn/src/main_loop.rs
+--- a/app/reborn/src/main_loop.rs
++++ b/app/reborn/src/main_loop.rs
+@@ -279,6 +279,7 @@
+         shelf_written: Default::default(),
+         paused_at: None,
+         scan_asked: false,
++        trash_rescan_pending: false,
+         sleep_fading: false,
+         sleep_minutes_shown: None,
+         headphones: None,
+@@ -850,6 +851,7 @@
+         self.input(rt);
+         self.playback_events(rt);
+         self.scan_results(rt);
++        rt.trash_rescan_tick();
+         self.query_results(rt);
+         self.wifi_and_replies(rt);
+         self.bluetooth(rt);
+@@ -1768,6 +1770,10 @@
+             let req = env.request;
+             let id = req.id;
+             let reply = env.reply;
++            if rt.ui.trash_writing && !sleep_control_allowed(&req.command) {
++                let _ = reply.try_send(Response::error(id, "trash_operation_in_progress"));
++                continue;
++            }
+             if rt.sleep_prepared && !sleep_control_allowed(&req.command) {
+                 let _ = reply.try_send(Response::error(id, "sleep_operation_in_progress"));
+                 continue;
+diff --git a/app/reborn/src/main.rs b/app/reborn/src/main.rs
+--- a/app/reborn/src/main.rs
++++ b/app/reborn/src/main.rs
+@@ -282,6 +282,7 @@
+     /// source or a USB transfer begin are not (the empty-library screen and
+     /// the song count say the same).
+     scan_asked: bool,
++    trash_rescan_pending: bool,
+     /// The sleep timer has lowered the playback volume.
+     sleep_fading: bool,
+     /// The sleep timer's minutes left as last drawn (they change on screen).
+diff --git a/app/reborn/src/runtime/idle.rs b/app/reborn/src/runtime/idle.rs
+--- a/app/reborn/src/runtime/idle.rs
++++ b/app/reborn/src/runtime/idle.rs
+@@ -85,7 +85,7 @@
+             self.model.playback,
+             PlaybackState::Playing | PlaybackState::Buffering
+         );
+-        let busy = self.model.platform.busy.is_some()
++        let busy = self.ui.trash_writing || self.model.platform.busy.is_some()
+             || self.playback.has_pending_start()
+             || self.pending_reconfiguration.is_some()
+             || self.model.library.scanning
+diff --git a/app/reborn/src/runtime/sleep.rs b/app/reborn/src/runtime/sleep.rs
+--- a/app/reborn/src/runtime/sleep.rs
++++ b/app/reborn/src/runtime/sleep.rs
+@@ -26,6 +26,9 @@
+         self.dirty.mark_render();
+     }
+     pub(crate) fn prepare_sleep(&mut self) -> Result<Value, String> {
++        if self.ui.trash_writing {
++            return Err("trash_operation_in_progress".into());
++        }
+         if self.sleep_prepared {
+             return Err("sleep_operation_in_progress".into());
+         }
+diff --git a/crates/reborn-ui/src/lib.rs b/crates/reborn-ui/src/lib.rs
+--- a/crates/reborn-ui/src/lib.rs
++++ b/crates/reborn-ui/src/lib.rs
+@@ -491,6 +491,14 @@
+     wifi_join_seen: u64,
+     /// Playlist files as read, and what the Playlist screens are doing.
+     pub playlists: playlists_ui::PlaylistsView,
++    /// Snapshot of matching playlist rows, built once when the listener asks.
++    pub(crate) song_memberships: Vec<Item>,
++    pub trash_entries: Vec<reborn_core::TrashEntry>,
++    pub trash_warnings: Vec<String>,
++    pub trash_busy: bool,
++    pub trash_writing: bool,
++    pub(crate) trash_pending: Option<reborn_core::TrashRequest>,
++    pub(crate) selection_library_stamp: Option<(usize, usize)>,
+     /// Which library song each playlist entry names.
+     playlist_index: RefCell<playlist_index::Index>,
+     playlist_rows_cache: RefCell<Option<(playlists_ui::RowsKey, Vec<Item>)>>,
+@@ -801,6 +809,10 @@
+         ConfirmAction::ClearCache => "Clear",
+         ConfirmAction::DeletePlaylist => "Delete",
+         ConfirmAction::ClearPlaylist => "Clear",
++        ConfirmAction::TrashMove => "Move to Trash",
++        ConfirmAction::TrashRestore => "Restore",
++        ConfirmAction::TrashPurge | ConfirmAction::TrashEmpty => "Delete Permanently",
++        ConfirmAction::RemovePlaylistSelection | ConfirmAction::RemovePlaylistDuplicates => "Remove",
+         ConfirmAction::PowerOff => "Power Off",
+         ConfirmAction::Reboot => "Restart",
+         ConfirmAction::Platform(PlatformTask::UpdateApply) => "Restart and Install",
+@@ -818,6 +830,22 @@
+ 
+ fn confirm_copy(action: ConfirmAction) -> (&'static str, &'static str) {
+     match action {
++        ConfirmAction::TrashMove => (
++            "Move Selected Music to Trash?",
++            "Files stay on their storage and can be restored. Playlist entries stay. Playback must be paused.",
++        ),
++        ConfirmAction::TrashRestore => (
++            "Restore This Song?",
++            "Return the file to its original folder, without replacing any file there.",
++        ),
++        ConfirmAction::TrashPurge => (
++            "Permanently Delete This Song?",
++            "The audio file will be removed from storage. This cannot be undone.",
++        ),
++        ConfirmAction::TrashEmpty => (
++            "Permanently Empty Listed Trash?",
++            "Deletes the listed files on connected storages. This cannot be undone.",
++        ),
+         ConfirmAction::DeletePlaylist => (
+             "Delete This Playlist?",
+             "The playlist file is deleted from the player. Your songs stay.",
+@@ -825,6 +853,14 @@
+         ConfirmAction::ClearPlaylist => (
+             "Clear This Playlist?",
+             "Every song is taken out of it. The playlist stays, and so do your songs.",
++        ),
++        ConfirmAction::RemovePlaylistDuplicates => (
++            "Remove Exact Duplicates?",
++            "Keep the first entry for each identical file path. Music files stay.",
++        ),
++        ConfirmAction::RemovePlaylistSelection => (
++            "Remove Selected Songs?",
++            "Only the selected playlist entries are removed. Your music files stay.",
+         ),
+         ConfirmAction::ClearQueue => (
+             "Clear Upcoming Songs?",
+diff --git a/crates/reborn-ui/src/pages/library.rs b/crates/reborn-ui/src/pages/library.rs
+--- a/crates/reborn-ui/src/pages/library.rs
++++ b/crates/reborn-ui/src/pages/library.rs
+@@ -7,6 +7,42 @@
+     if m.navigation.filter == crate::SHARE {
+         return share(ui);
+     }
++    if m.navigation.filter.starts_with("starpop_trash") && ui.trash_busy {
++        return Page::hero("Working on Trash…", "You can return to other menus while the files are being processed.");
++    }
++    if m.navigation.filter == "starpop_trash" {
++        let mut rows = vec![row("Refresh", "starpop_trash_refresh", "")];
++        if !ui.trash_entries.is_empty() {
++            rows.push(row("Empty Listed Trash", "starpop_trash_empty",
++                crate::components::count(ui.trash_entries.len(), "song", "songs")));
++        }
++        for entry in &ui.trash_entries {
++            let title = if entry.title.is_empty() {
++                entry.relative.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("Song".into())
++            } else { entry.title.clone() };
++            rows.push(row(&title, &format!("starpop_trash_entry:{}:{}", entry.source_id, entry.id),
++                format!("{} · {}", entry.artist, human_bytes(entry.size))).with_kind(RowKind::Chevron));
++        }
++        let mut page = Page::rows(rows);
++        if !ui.trash_warnings.is_empty() {
++            page.status = Some("Some trash records could not be read; their files stay.".into());
++        } else if ui.trash_entries.is_empty() {
++            page.status = Some("No deleted songs on connected storages.".into());
++        }
++        return page;
++    }
++    if m.navigation.filter.starts_with("starpop_trash_item:") {
++        let key = m.navigation.filter.trim_start_matches("starpop_trash_item:");
++        let Some(entry) = ui.trash_entries.iter().find(|entry| format!("{}:{}", entry.source_id, entry.id) == key) else {
++            return Page::rows(vec![row("Back", "back", "")]);
++        };
++        return Page::rows(vec![
++            row("Restore Song", "starpop_trash_restore", &entry.title),
++            row("Delete Permanently", "starpop_trash_purge", human_bytes(entry.size)),
++            row("Original Path", &format!("value:Original Path\u{1f}{}", entry.relative.display()), entry.relative.to_string_lossy()),
++            row("Back", "back", ""),
++        ]);
++    }
+     // Short enough for the value column; the root row counts the songs too.
+     let scan = if m.library.scanning {
+         "Scanning…".to_owned()
+@@ -29,6 +65,7 @@
+             row("Storage", "storage", storage).with_kind(RowKind::Chevron),
+             row("Wi-Fi Share", "wifi_share", "Copy music from a phone").with_kind(RowKind::Chevron),
+             row("Last.fm", "lastfm", lastfm_summary(ui, m)).with_kind(RowKind::Chevron),
++            row("Trash", "starpop_trash_open", "Restore or delete songs").with_kind(RowKind::Chevron),
+         ])
+     }
+ }
+diff --git a/crates/reborn-core/src/lib.rs b/crates/reborn-core/src/lib.rs
+--- a/crates/reborn-core/src/lib.rs
++++ b/crates/reborn-core/src/lib.rs
+@@ -596,6 +596,48 @@
+     Delete(std::path::PathBuf),
+ }
+ 
++/// A song's identity and revision as shown to the listener.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct TrashTrack {
++    pub source_id: String,
++    pub path: PathBuf,
++    pub size: u64,
++    pub mtime: i64,
++}
++impl From<&Track> for TrashTrack {
++    fn from(t: &Track) -> Self {
++        Self { source_id: t.source_id.clone(), path: t.path.clone(), size: t.size, mtime: t.mtime }
++    }
++}
++impl TrashTrack {
++    pub fn matches(&self, t: &Track) -> bool {
++        self.source_id == t.source_id && self.path == t.path && self.size == t.size && self.mtime == t.mtime
++    }
++}
++
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
++pub struct TrashEntry {
++    pub id: String,
++    pub source_id: String,
++    pub relative: PathBuf,
++    pub title: String,
++    pub artist: String,
++    pub size: u64,
++    pub mtime: i64,
++    pub deleted_at: u64,
++}
++
++// The worker keeps the interface responsive; still bound the selection memory.
++pub const MAX_TRASH_BATCH: usize = 200;
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum TrashRequest {
++    Refresh,
++    Move(Vec<TrashTrack>),
++    Restore(TrashEntry),
++    Purge(Vec<TrashEntry>),
++}
++
+ /// Settings > Last.fm requests. A password lives only in `Login` on its way
+ /// to the one sign-in request and is never printed.
+ #[derive(Clone, PartialEq, Eq)]
+@@ -755,6 +797,12 @@
+     DeletePlaylist,
+     /// Take every song out of a playlist (Y2Linux #103).
+     ClearPlaylist,
++    RemovePlaylistSelection,
++    RemovePlaylistDuplicates,
++    TrashMove,
++    TrashRestore,
++    TrashPurge,
++    TrashEmpty,
+     Platform(PlatformTask),
+     /// The one-time question after the update: send error reports or not.
+     ReportsQuestion,
+@@ -1572,6 +1620,7 @@
+     StopPlayback,
+     Radio(RadioRequest),
+     Playlist(Box<PlaylistRequest>),
++    Trash(Box<TrashRequest>),
+     LastFm(LastFmRequest),
+     SetScrobbleLog(bool),
+     /// Settings → System → Software Update → Update Notifications (Y2Reborn #97).
 diff --git a/crates/reborn-platform/src/storage/trash.rs b/crates/reborn-platform/src/storage/trash.rs
 new file mode 100644
 --- /dev/null
 +++ b/crates/reborn-platform/src/storage/trash.rs
-@@ -0,0 +1,479 @@
+@@ -0,0 +1,483 @@
 +//! Recoverable song deletion. Each file is renamed on its own filesystem,
 +//! never copied. Paths are confined to verified source directory descriptors;
 +//! restoring cannot overwrite even a newly created destination.
@@ -2326,6 +2561,8 @@ new file mode 100644
 +const RECORD: &str = "record.json";
 +const PAYLOAD: &str = "payload";
 +const MAX_RECORD: u64 = 64 * 1024;
++// Renew the platform write window in bounded groups, not for every song.
++const WRITE_CHUNK: usize = 20;
 +
 +pub use reborn_core::TrashEntry;
 +
@@ -2654,14 +2891,16 @@ new file mode 100644
 +        return (moved, Some("Too many songs selected".into()));
 +    }
 +    for group in tracks.chunk_by(|a,b| a.source_id == b.source_id) {
-+        let result = with_source_write(music, &group[0].source_id, |source| {
-+            for track in group {
-+                move_in_window(track, music, source)?;
-+                moved.push(reborn_core::TrashTrack::from(track));
-+            }
-+            Ok(())
-+        });
-+        if let Err(e) = result { return (moved, Some(e)); }
++        for batch in group.chunks(WRITE_CHUNK) {
++            let result = with_source_write(music, &batch[0].source_id, |source| {
++                for track in batch {
++                    move_in_window(track, music, source)?;
++                    moved.push(reborn_core::TrashTrack::from(track));
++                }
++                Ok(())
++            });
++            if let Err(e) = result { return (moved, Some(e)); }
++        }
 +    }
 +    (moved, None)
 +}
@@ -2692,7 +2931,7 @@ new file mode 100644
 +pub fn purge_trash_batch(entries: &[TrashEntry], music: &Path) -> (usize, Option<String>) {
 +    let mut count = 0;
 +    for group in entries.chunk_by(|a,b| a.source_id == b.source_id) {
-+        for batch in group.chunks(reborn_core::MAX_TRASH_BATCH) {
++        for batch in group.chunks(WRITE_CHUNK) {
 +            let result = with_source_write(music, &batch[0].source_id, |source| {
 +                for entry in batch {
 +                    still_available(source, music)?;
