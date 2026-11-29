@@ -1,0 +1,111 @@
+name: Sign qualified music-management test candidate
+on:
+  push:
+    branches: [feature/music-management]
+    paths:
+      - '.github/workflows/music-management-sign-test.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  sign:
+    if: github.repository == 'rubennthepig/starpop-ota' && github.ref == 'refs/heads/feature/music-management'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 385eb00ea9d221ef29952bf7a84ebde3ceea575c
+          persist-credentials: false
+      - name: Verify exact successful run and archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/"$GITHUB_REPOSITORY"/actions/runs/46270327307 > "$RUNNER_TEMP/run.json"
+          gh api repos/"$GITHUB_REPOSITORY"/actions/artifacts/15315586095 > "$RUNNER_TEMP/artifact.json"
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import json,pathlib,sys
+          p=pathlib.Path(sys.argv[1])
+          r=json.loads((p/'run.json').read_text())
+          a=json.loads((p/'artifact.json').read_text())
+          assert r['conclusion']=='success' and r['status']=='completed'
+          assert r['head_sha']=='385eb00ea9d221ef29952bf7a84ebde3ceea575c'
+          assert a['workflow_run']['id']==r['id']==46270327307
+          assert a['id']==15315586095 and not a['expired']
+          assert a['digest']=='sha256:874d065bcbedd51bd44c345b818546b6846e1f5a8c4c7ddcffb030605514adbc'
+          PY
+          gh api repos/"$GITHUB_REPOSITORY"/actions/artifacts/15315586095/zip > "$RUNNER_TEMP/candidate.zip"
+          echo "874d065bcbedd51bd44c345b818546b6846e1f5a8c4c7ddcffb030605514adbc  $RUNNER_TEMP/candidate.zip" | sha256sum -c -
+          python3 - "$RUNNER_TEMP/candidate.zip" <<'PY'
+          import hashlib,json,pathlib,sys,zipfile
+          names={'Y2ROOT.img','BOOTIMG.img','RECOVERY.img','versions.json','SHA256SUMS'}
+          p=pathlib.Path('candidate'); p.mkdir()
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              for name in names:
+                  assert z.namelist().count(name)==1, name
+                  with z.open(name) as src,(p/name).open('wb') as dst:
+                      import shutil
+                      shutil.copyfileobj(src,dst)
+          sums={}
+          for line in (p/'SHA256SUMS').read_text().splitlines():
+              digest,name=line.split('  ',1)
+              assert name in names-{'SHA256SUMS'} and name not in sums
+              sums[name]=digest
+          assert set(sums)==names-{'SHA256SUMS'}
+          for name,digest in sums.items():
+              with (p/name).open('rb') as f: assert hashlib.file_digest(f,'sha256').hexdigest()==digest, name
+          v=json.loads((p/'versions.json').read_text())
+          assert v['update_sequence']==19900 and v['release_version']=='1.0.0-beta.9.3.42'
+          PY
+      - name: Install verification runtime
+        run: sudo apt-get update && sudo apt-get install -y libsodium-dev
+      - name: Sign exact candidate without publishing a release
+        env:
+          STARPOP_KEY: ${{ secrets.STARPOP_OTA_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keydir=$(mktemp -d "$RUNNER_TEMP/starpop-key.XXXXXX")
+          trap 'rm -rf "$keydir"' EXIT
+          printf '%s' "$STARPOP_KEY" | base64 -d > "$keydir/ota.key"
+          unset STARPOP_KEY
+          python3 - "$keydir/ota.key" <<'PY'
+          import json,pathlib,sys
+          k=pathlib.Path(sys.argv[1]).read_bytes()
+          assert len(k)==64 and k[32:].hex()==json.loads(pathlib.Path('public-key.json').read_text())['public_key_hex']
+          PY
+          python3 ci/package.py package --image candidate/Y2ROOT.img --bootimg candidate/BOOTIMG.img --recovery candidate/RECOVERY.img --versions candidate/versions.json --output signed --private "$keydir/ota.key" --key-id starpop-ota-v1 --sequence 19900 --rollback-allowed --notes "Starpop music-management test candidate. Host and exFAT tests passed; physical qualification pending." > "$RUNNER_TEMP/package-manifest.json"
+      - name: Independently verify signature and payloads
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import ctypes,ctypes.util,hashlib,json,pathlib
+          p=pathlib.Path('signed')
+          raw=(p/'manifest.json').read_bytes()
+          sig=(p/'manifest.sig').read_bytes()
+          pub=bytes.fromhex(json.loads(pathlib.Path('public-key.json').read_text())['public_key_hex'])
+          s=ctypes.CDLL(ctypes.util.find_library('sodium'))
+          assert s.sodium_init()>=0
+          s.crypto_sign_verify_detached.argtypes=[ctypes.c_char_p,ctypes.c_char_p,ctypes.c_ulonglong,ctypes.c_char_p]
+          assert len(sig)==64 and len(pub)==32 and s.crypto_sign_verify_detached(sig,raw,len(raw),pub)==0
+          m=json.loads(raw)
+          assert m['sequence']==19900 and m['rollback_allowed'] and not m['allow_downgrade']
+          assert m['key_id']=='starpop-ota-v1'
+          expected={'rootfs':'Y2ROOT.img','bootimg':'BOOTIMG.img','recovery':'RECOVERY.img'}
+          assert set(m['payloads'])==set(expected)
+          for kind,name in expected.items():
+              rec=m['payloads'][kind]
+              f=p/rec['name']
+              assert f.parent==p and f.stat().st_size==rec['bytes']
+              with f.open('rb') as stream: assert hashlib.file_digest(stream,'sha256').hexdigest()==rec['sha256']
+              with (pathlib.Path('candidate')/name).open('rb') as stream: assert hashlib.file_digest(stream,'sha256').hexdigest()==rec['raw_sha256']
+          print('Signature and all three payloads verified')
+          PY
+          (cd signed; sha256sum * > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-starpop-music-management-test
+          path: signed/
+          if-no-files-found: error
+          retention-days: 7
