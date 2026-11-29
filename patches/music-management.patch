@@ -1031,7 +1031,7 @@ diff --git a/crates/reborn-ui/src/context_menus.rs b/crates/reborn-ui/src/contex
 +            self.flash(format!("Select up to {} songs at a time", reborn_core::MAX_TRASH_BATCH));
 +            return Effect::None;
 +        }
-+        if matches!(m.playback, PlaybackState::Playing | PlaybackState::Buffering) {
++        if matches!(m.playback, reborn_core::PlaybackState::Playing | reborn_core::PlaybackState::Buffering) {
 +            self.flash("Pause playback before moving songs to Trash");
 +            return Effect::None;
 +        }
@@ -1542,7 +1542,7 @@ diff --git a/crates/reborn-ui/src/up_next.rs b/crates/reborn-ui/src/up_next.rs
 +                .filter(|t| t.is_music() && !t.is_radio())
 +                .map(reborn_core::TrashTrack::from).collect();
 +            let effect = self.ask_trash_move(m, songs);
-+            if self.trash_pending.is_some() && m.navigation.modal == Some(Modal::Confirm(ConfirmAction::TrashMove)) {
++            if self.trash_pending.is_some() && m.navigation.modal == Some(reborn_core::Modal::Confirm(reborn_core::ConfirmAction::TrashMove)) {
 +                self.selection = None;
 +            }
 +            return effect;
@@ -1917,7 +1917,7 @@ diff --git a/crates/reborn-ui/src/tests.rs b/crates/reborn-ui/src/tests.rs
 +    use reborn_core::{TrashEntry, TrashRequest, TrashTrack};
 +    let (mut ui, mut m) = playlists_app();
 +    m.screen = Screen::TrackInfo;
-+    m.playback = PlaybackState::Paused;
++    m.playback = reborn_core::PlaybackState::Paused;
 +    m.queue.clear();
 +    let song = m.library.tracks[1].clone();
 +    ui.open_track_info(&mut m, &song);
