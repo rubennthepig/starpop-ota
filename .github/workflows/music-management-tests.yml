@@ -24,7 +24,7 @@ jobs:
       - name: Install graphics dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libdrm-dev libgbm-dev libegl1-mesa-dev libgles2-mesa-dev libdbus-1-dev
+          sudo apt-get install -y build-essential pkg-config libdrm-dev libgbm-dev libegl1-mesa-dev libgles2-mesa-dev libdbus-1-dev libblkid-dev
       - name: Fetch exact upstream and check patch
         env:
           BASELINE: ${{ matrix.baseline }}
